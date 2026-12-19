@@ -12,6 +12,7 @@ import { collectFileManifest } from './file-manifest.ts';
 import { audit, snapshot } from './inventory.ts';
 import { executionJournalPath, readExecutionJournal } from './journal.ts';
 import { jsonDocument, writeJson } from './json-output.ts';
+import { inspectOpf } from './opf.ts';
 import { sourcesInSnapshot, validatePlan } from './plan.ts';
 import { dryRun } from './preflight.ts';
 import { libraryKeySchema, snapshotHeaderSchema, snapshotSchema } from './records.ts';
@@ -30,6 +31,7 @@ Usage:
   bookorbit-taxonomy apply --plan FILE [--snapshot FILE] --execute [--resume] [--limit N] [--output FILE]
   bookorbit-taxonomy verify --run DIR|JOURNAL [--snapshot FILE] [--output FILE]
   bookorbit-taxonomy manifest --root DIR [--compare FILE] [--output FILE]
+  bookorbit-taxonomy opf --file FILE [--file FILE] [--output FILE]
 
 Configuration: BOOKORBIT_BASE_URL and BOOKORBIT_API_KEY from the environment or .env.
 JSON goes to stdout unless --output FILE is used. Status summaries go to stderr.
@@ -50,6 +52,7 @@ const options = {
   run: { type: 'string' },
   root: { type: 'string' },
   compare: { type: 'string' },
+  file: { type: 'string', multiple: true },
 } as const;
 
 function api() {
@@ -121,7 +124,7 @@ async function main(args: string[]) {
   const allowed: Record<string, string[]> = {
     doctor: [], inventory: [], export: ['library'], audit: [],
     validate: ['plan', 'snapshot'], apply: ['plan', 'snapshot', 'dry-run', 'execute', 'resume', 'limit'],
-    verify: ['run', 'snapshot'], manifest: ['root', 'compare'],
+    verify: ['run', 'snapshot'], manifest: ['root', 'compare'], opf: ['file'],
   };
   if (!Object.hasOwn(allowed, command)) usageError(`Unknown command: ${command}`);
   const permitted = allowed[command] ?? [];
@@ -141,6 +144,15 @@ async function main(args: string[]) {
   await checkOutputPath(values.output, [values.plan, values.snapshot, journalPath, journalPath && `${journalPath}.lock`]);
 
   const output = (value: unknown) => writeJson(jsonDocument(value), values.output);
+  if (command === 'opf') {
+    if (!values.file?.length) usageError('--file FILE is required');
+    await checkOutputPath(values.output, values.file);
+    const files = [];
+    for (const path of values.file) files.push({ path, ...await inspectOpf(path) });
+    await output({ schemaVersion: 1, wroteToBookOrbit: false, files });
+    process.stderr.write(`Inspected ${files.length} OPF files.\n`);
+    return;
+  }
   if (command === 'manifest') {
     if (!values.root) usageError('--root DIR is required');
     await checkOutputPath(values.output, [values.compare]);

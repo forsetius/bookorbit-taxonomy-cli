@@ -137,6 +137,14 @@ node dist/cli.js manifest --root /path/to/destination --compare runs/001/source-
 
 Raport porównuje zawartość według SHA-256 i rozmiaru. Uwzględnia zmianę ścieżek i liczbę identycznych kopii. Pominięte dowiązania i inne pliki specjalne oznaczają niepełny audyt. Zapisuj manifesty poza mierzonymi katalogami, żeby same raporty nie weszły do porównania.
 
+## Porównanie metadanych OPF
+
+`opf` odczytuje wskazane pliki metadanych Calibre lub EPUB. Pokazuje tytuły, autorów, wydawcę, daty, język, pola serii Calibre i identyfikatory wraz z oznaczeniami zapisanymi w pliku. Zestawienie pomaga ocenić, czy formaty należą do jednego wydania. Polecenie działa lokalnie i pozostawia rozstrzygnięcie osobie układającej plan.
+
+```bash
+node dist/cli.js opf --file 'wersja PDF.opf' --file 'wersja MOBI.opf' --output runs/001/opf.json
+```
+
 ## Wyniki i testy
 
 Polecenia zwracają JSON na standardowe wyjście albo do pliku po `--output`. Podsumowania trafiają na standardowe wyjście błędów. Eksport plikowy powstaje atomowo po zakończeniu odczytu. Zmiana liczby rekordów lub powtórzenie ID podczas stronicowania przerywa eksport. Snapshot jest zapisem odczytów wykonanych w pewnym przedziale czasu, bez blokowania zmian na serwerze.
