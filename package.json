@@ -1,0 +1,26 @@
+{
+  "name": "bookorbit-taxonomy-cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Review and apply BookOrbit taxonomy plans",
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "bin": {
+    "bookorbit-taxonomy": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc --project tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test",
+    "start": "node src/cli.ts"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "6.0.3"
+  }
+}

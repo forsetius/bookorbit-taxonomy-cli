@@ -1,0 +1,180 @@
+{
+  "schemaVersion": 1,
+  "taxonomyVersion": "1.1",
+  "snapshotId": "4aaa3054-0a76-46b1-9395-72d1807a62bc",
+  "instanceId": "d32fdbed1b785c50cf28c8b974a814b95cd2fff5af474d02c93112706b7112a1",
+  "collectedAt": "2026-12-19T10:00:00.000Z",
+  "scope": "dock",
+  "libraries": [
+    {
+      "id": 21,
+      "name": "Informatyka",
+      "folders": [
+        {
+          "id": 22,
+          "path": "/books/it"
+        }
+      ],
+      "organizationMode": "book_per_folder",
+      "allowedFormats": [
+        "epub",
+        "pdf"
+      ]
+    }
+  ],
+  "libraryMappings": [
+    {
+      "key": "fiction",
+      "name": "Beletrystyka",
+      "expectedPath": "/books/fiction",
+      "issues": [
+        "library-not-visible",
+        "expected-folder-not-uniquely-mapped"
+      ]
+    },
+    {
+      "key": "nonfiction",
+      "name": "Literatura faktu",
+      "expectedPath": "/books/nonfiction",
+      "issues": [
+        "library-not-visible",
+        "expected-folder-not-uniquely-mapped"
+      ]
+    },
+    {
+      "key": "studies",
+      "name": "Opracowania",
+      "expectedPath": "/books/studies",
+      "issues": [
+        "library-not-visible",
+        "expected-folder-not-uniquely-mapped"
+      ]
+    },
+    {
+      "key": "guides",
+      "name": "Poradniki",
+      "expectedPath": "/books/guides",
+      "issues": [
+        "library-not-visible",
+        "expected-folder-not-uniquely-mapped"
+      ]
+    },
+    {
+      "key": "it",
+      "name": "Informatyka",
+      "expectedPath": "/books/it",
+      "library": {
+        "id": 21,
+        "name": "Informatyka",
+        "folders": [
+          {
+            "id": 22,
+            "path": "/books/it"
+          }
+        ],
+        "organizationMode": "book_per_folder",
+        "allowedFormats": [
+          "epub",
+          "pdf"
+        ]
+      },
+      "folderId": 22,
+      "issues": []
+    },
+    {
+      "key": "rpg",
+      "name": "RPG",
+      "expectedPath": "/books/rpg",
+      "issues": [
+        "library-not-visible",
+        "expected-folder-not-uniquely-mapped"
+      ]
+    },
+    {
+      "key": "comics",
+      "name": "Komiksy",
+      "expectedPath": "/books/comics",
+      "issues": [
+        "library-not-visible",
+        "expected-folder-not-uniquely-mapped"
+      ]
+    },
+    {
+      "key": "magazines",
+      "name": "Czasopisma",
+      "expectedPath": "/books/magazines",
+      "issues": [
+        "library-not-visible",
+        "expected-folder-not-uniquely-mapped"
+      ]
+    }
+  ],
+  "records": [
+    {
+      "metadata": {
+        "title": "Practical Event Queues",
+        "authors": [
+          "Ada Example"
+        ],
+        "language": "en",
+        "publishedYear": 2025
+      },
+      "layers": {
+        "embedded": {
+          "title": "Practical Event Queues",
+          "authors": [
+            "Ada Example"
+          ],
+          "language": "en",
+          "publishedYear": 2025
+        },
+        "fetched": null,
+        "selected": null
+      },
+      "revision": "2026-12-19T10:00:00.000Z",
+      "files": [
+        {
+          "name": "Practical Event Queues.epub",
+          "format": "epub",
+          "role": "content",
+          "sizeBytes": 91600,
+          "sortOrder": 1
+        },
+        {
+          "name": "Practical Event Queues.pdf",
+          "format": "pdf",
+          "role": "content",
+          "sizeBytes": 215300,
+          "sortOrder": 2
+        },
+        {
+          "name": "metadata.opf",
+          "format": null,
+          "role": "metadata",
+          "sizeBytes": 1200,
+          "sortOrder": 3
+        }
+      ],
+      "status": "ready",
+      "fileEvidence": "dock-unit",
+      "libraryId": null,
+      "folderId": null,
+      "dockId": null,
+      "holdReason": null,
+      "hasError": false,
+      "source": {
+        "kind": "dock",
+        "id": "50",
+        "fingerprint": "bfcb65764737c542999bb5924d06f41fa101cd2c9206d4be6205e1cb7addb5f7"
+      }
+    }
+  ],
+  "summary": {
+    "records": 1,
+    "reportedFiles": 3,
+    "dockByStatus": {
+      "ready": 1
+    },
+    "booksByLibraryId": {}
+  }
+}

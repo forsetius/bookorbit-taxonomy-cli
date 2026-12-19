@@ -1,0 +1,250 @@
+import { ApiError } from './api-client.ts';
+import { BookOrbit } from './bookorbit.ts';
+import type { CustomField } from './bookorbit.ts';
+import { mapLibraries } from './discovery.ts';
+import type { LibraryMapping } from './discovery.ts';
+import { asCandidate, DuplicateIndex } from './duplicates.ts';
+import {
+  diffChange, isChange, needsReview, proposedMetadata, referenceKey, sourcesInSnapshot, taxonomicCustomFields,
+} from './plan.ts';
+import type { Change, Plan, PlanIssue, PlanItem } from './plan.ts';
+import { fingerprint, snapshotSchema } from './records.ts';
+import type { CatalogRecord, Metadata } from './records.ts';
+import { validateTaxonomy } from './taxonomy.ts';
+import { taxonomyVersion } from './taxonomy-v1.1.ts';
+
+type Status = 'ready' | 'unchanged' | 'skipped' | 'review-required' | 'conflict' | 'failed' | 'deferred';
+
+interface ItemResult {
+  source: PlanItem['source'];
+  decision: PlanItem['decision'];
+  reason: string;
+  evidence: string[];
+  status: Status;
+  destination?: Change['destination'];
+  target?: { libraryId: number; folderId?: number };
+  files?: CatalogRecord['files'];
+  fileEvidence?: CatalogRecord['fileEvidence'];
+  changes?: ReturnType<typeof diffChange>;
+  issues?: PlanIssue[];
+  duplicateMatches?: ReturnType<DuplicateIndex['matches']>;
+  unavailableFields?: string[];
+  lockedFields?: string[];
+  warnings?: string[];
+}
+
+function describe(item: PlanItem) {
+  return {
+    source: item.source,
+    decision: item.decision,
+    reason: item.reason,
+    evidence: item.evidence,
+    destination: isChange(item) ? item.destination : undefined,
+  };
+}
+
+function checkSource(importing: boolean, source: CatalogRecord, mapping: LibraryMapping, issues: PlanIssue[]) {
+  const library = mapping.library;
+  if (!library) {
+    issues.push({ field: 'destination', message: 'Destination library is missing or ambiguous' });
+    return;
+  }
+  if (!importing) {
+    if (source.libraryId !== library.id) {
+      issues.push({ field: 'destination', message: 'Normalization must stay in the current library' });
+    }
+    return;
+  }
+  if (library.readOnly) issues.push({ field: 'destination', message: 'Destination library is configured as read-only' });
+  if (!mapping.folderId || mapping.issues.includes('expected-folder-as-book')) {
+    issues.push({ field: 'destination', message: 'Destination folder mapping or grouping differs from taxonomy v1.1' });
+  }
+  if (source.status !== 'ready' || source.holdReason || source.hasError) {
+    issues.push({ field: 'source', message: 'BookOrbit reported that the Dock record requires attention' });
+  }
+  if (source.libraryId != null && source.libraryId !== library.id || source.folderId != null && source.folderId !== mapping.folderId) {
+    issues.push({ field: 'destination', message: 'Dock record has a different assigned library or folder' });
+  }
+  if (source.alsoIn?.length) {
+    issues.push({ field: 'source', message: 'BookOrbit reports a possible existing record' });
+  }
+  const contentFiles = source.files.filter((file) => file.role === 'content');
+  if (!contentFiles.length || contentFiles.some((file) => !file.format)) {
+    issues.push({ field: 'source.files', message: 'Dock did not report every content format' });
+  }
+  if (source.files.some((file) => file.format === 'pobi' || file.name?.toLowerCase().endsWith('.pobi'))) {
+    issues.push({ field: 'source.files', message: 'POBI needs separate compatibility review' });
+  }
+  const allowedFormats = library.allowedFormats?.map((format) => format.toLowerCase());
+  if (allowedFormats?.length && contentFiles.some((file) => file.format && !allowedFormats.includes(file.format.toLowerCase()))) {
+    issues.push({ field: 'destination', message: 'The destination library excludes a staged content format' });
+  }
+}
+
+export function checkMetadata(item: Change, source: CatalogRecord, metadata: Metadata, issues: PlanIssue[]) {
+  const targetFields = { ...taxonomicCustomFields(source), ...item.taxonomy.customFields };
+  const relevantFields = Object.fromEntries(Object.entries(targetFields).filter(([key]) =>
+    Object.hasOwn(item.taxonomy.customFields, key) || key === 'game' || key === 'game_edition',
+  ));
+  issues.push(...validateTaxonomy(item.destination, { ...item.taxonomy, customFields: relevantFields }));
+
+  if (metadata.seriesIndex != null && !metadata.seriesName &&
+      ('seriesName' in (item.metadataPatch ?? {}) || 'seriesIndex' in (item.metadataPatch ?? {}))) {
+    issues.push({ field: 'metadataPatch.seriesIndex', message: 'The resulting series index has no series name' });
+  }
+  if (metadata.publishedDate && metadata.publishedYear && Number(metadata.publishedDate.slice(0, 4)) !== metadata.publishedYear &&
+      ('publishedDate' in (item.metadataPatch ?? {}) || 'publishedYear' in (item.metadataPatch ?? {}))) {
+    issues.push({ field: 'metadataPatch.publishedYear', message: 'The resulting publication date and year disagree' });
+  }
+}
+
+export function resolveCustomField(fields: CustomField[] | undefined, libraryId: number | undefined, key: string) {
+  const matches = fields?.filter((field) => field.key === key && !field.archivedAt) ?? [];
+  const definition = matches[0];
+  return matches.length === 1 && definition?.type === 'text' && libraryId !== undefined &&
+    definition.enabledLibraryIds.includes(libraryId) ? definition : undefined;
+}
+
+export async function dryRun(bookOrbit: BookOrbit, plan: Plan, value: unknown, limit?: number) {
+  const snapshot = snapshotSchema.parse(value);
+  const snapshotIssues = sourcesInSnapshot(plan, snapshot, fingerprint(bookOrbit.client.origin));
+  const results: ItemResult[] = [];
+  if (snapshotIssues.length) return report(plan, results, snapshotIssues);
+  const items = plan.items.filter((item): item is Change => isChange(item) && !needsReview(item));
+  const selected = new Set((limit === undefined ? items : items.slice(0, limit)).map((item) => referenceKey(item.source)));
+  const selectedItems = items.filter((item) => selected.has(referenceKey(item.source)));
+  const sourceRecords = new Map<string, CatalogRecord>();
+  const sourceFailures = new Map<string, ApiError>();
+  const imports = selectedItems.some((item) => item.decision === 'import');
+  const libraries = selectedItems.length ? await bookOrbit.libraries() : [];
+  const mappings = new Map(mapLibraries(libraries).map((mapping) => [mapping.key, mapping]));
+
+  const fieldsNeeded = selectedItems.some((item) => Object.keys(item.taxonomy.customFields).length > 0);
+  const fields = fieldsNeeded ? await bookOrbit.fields().catch((error: unknown) => {
+    if (error instanceof ApiError && [401, 403, 404].includes(error.status ?? 0)) return undefined;
+    throw error;
+  }) : undefined;
+
+  for (const { source } of selectedItems) {
+    const key = referenceKey(source);
+    try {
+      sourceRecords.set(key, await bookOrbit.get(source.kind, source.id));
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      sourceFailures.set(key, error);
+    }
+  }
+
+  const duplicates = new DuplicateIndex();
+  const listedDockSources = new Set<string>();
+  if (imports && sourceRecords.size) {
+    for await (const source of bookOrbit.dockRecords()) {
+      duplicates.add(asCandidate(source));
+      const key = referenceKey(source.source);
+      const previouslyRead = sourceRecords.get(key);
+      if (previouslyRead) {
+        sourceRecords.set(key, source);
+        listedDockSources.add(key);
+      }
+    }
+    for (const library of libraries) {
+      for await (const card of bookOrbit.bookCards(library.id)) {
+        duplicates.add({ kind: 'book', id: String(card.id), libraryId: library.id, metadata: card });
+      }
+    }
+    for (const item of selectedItems) {
+      if (item.decision !== 'import') continue;
+      const source = sourceRecords.get(referenceKey(item.source));
+      if (source) duplicates.add({ ...asCandidate(source), metadata: proposedMetadata(item, source) });
+    }
+  }
+
+  for (const item of plan.items) {
+    const base = describe(item);
+    if (item.decision === 'skip') { results.push({ ...base, status: 'skipped' }); continue; }
+    if (needsReview(item)) { results.push({ ...base, status: 'review-required' }); continue; }
+    const key = referenceKey(item.source);
+    if (!selected.has(key)) { results.push({ ...base, status: 'deferred' }); continue; }
+    if (!isChange(item)) continue;
+    const source = sourceRecords.get(key);
+    if (!source) {
+      const error = sourceFailures.get(key);
+      results.push({
+        ...base,
+        status: error?.status === 404 ? 'conflict' : 'failed',
+        issues: [{ field: 'source', message: error?.status === 404 ? 'Source is no longer visible' : error?.message ?? 'Source unavailable' }],
+      });
+      continue;
+    }
+    const mapping = mappings.get(item.destination);
+    if (!mapping) throw new Error('Unsupported destination in validated plan');
+    const proposed = proposedMetadata(item, source);
+    const issues: PlanIssue[] = [];
+    if (source.source.fingerprint !== item.source.fingerprint) {
+      issues.push({ field: 'source.fingerprint', message: 'Source changed since export. Re-export and review the plan.' });
+    }
+    const previousMapping = snapshot.libraryMappings.find((entry) => entry.key === item.destination);
+    if (previousMapping?.library?.id !== mapping.library?.id ||
+        (item.decision === 'import' && previousMapping?.folderId !== mapping.folderId)) {
+      issues.push({ field: 'destination', message: 'Destination library or folder changed since export' });
+    }
+    if (item.decision === 'import' && !listedDockSources.has(key)) {
+      issues.push({ field: 'source', message: 'Dock source is no longer visible in the queue' });
+    }
+    checkSource(item.decision === 'import', source, mapping, issues);
+    checkMetadata(item, source, proposed, issues);
+    for (const key of Object.keys(item.taxonomy.customFields)) {
+      if (!resolveCustomField(fields, mapping.library?.id, key)) {
+        issues.push({
+          field: `customFields.${key}`,
+          message: fields ? 'A unique active text definition enabled for the destination is required' : 'Definitions could not be verified',
+        });
+      }
+    }
+    const duplicateMatches = item.decision === 'import'
+      ? duplicates.matches({ ...asCandidate(source), metadata: proposed })
+      : [];
+    if (duplicateMatches.length) issues.push({ field: 'source', message: 'Potential duplicate requires manual review' });
+    const changes = diffChange(item, source);
+    results.push({
+      ...base,
+      status: issues.length ? 'conflict' : changes.length || item.decision === 'import' ? 'ready' : 'unchanged',
+      target: mapping.library ? { libraryId: mapping.library.id, folderId: mapping.folderId } : undefined,
+      files: source.files,
+      fileEvidence: source.fileEvidence,
+      changes,
+      issues,
+      duplicateMatches,
+      unavailableFields: [
+        ...(['genres', 'tags'] as const).filter((field) => source.metadata[field] === undefined),
+        ...(source.customMetadata === undefined ? ['customMetadata'] : []),
+        ...(source.lockedFields === undefined ? ['lockedFields'] : []),
+      ],
+      lockedFields: source.lockedFields,
+      warnings: [
+        ...(mapping.library?.accessLevel === 'viewer' ? ['The API key reports viewer access for this library'] : []),
+        ...(mapping.library?.fileWriteEnabled ? ['The library has metadata file writes enabled'] : []),
+        ...(mapping.library?.fileRenameEnabled ? ['The library has file renaming enabled'] : []),
+      ],
+    });
+  }
+  return report(plan, results, []);
+}
+
+function report(plan: Plan, results: ItemResult[], issues: PlanIssue[]) {
+  const counts = { ready: 0, unchanged: 0, skipped: 0, 'review-required': 0, conflict: 0, failed: 0, deferred: 0 };
+  const byLibrary: Partial<Record<Change['destination'], number>> = {};
+  for (const item of results) {
+    counts[item.status]++;
+    if (item.destination) byLibrary[item.destination] = (byLibrary[item.destination] ?? 0) + 1;
+  }
+  return {
+    schemaVersion: 1, taxonomyVersion, snapshotId: plan.snapshotId, checkedAt: new Date().toISOString(),
+    mode: 'dry-run', wroteToBookOrbit: false,
+    ok: !issues.length && counts.conflict === 0 && counts.failed === 0,
+    summary: { planned: plan.items.length, ...counts, byLibrary },
+    duplicateCoverage: 'visible catalogue cards, Dock rows and proposed imports',
+    fileCoverage: 'API-reported files before changes',
+    issues, items: results,
+  };
+}

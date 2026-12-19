@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "taxonomyVersion": "1.1",
+  "snapshotId": "4aaa3054-0a76-46b1-9395-72d1807a62bc",
+  "items": [
+    {
+      "source": {
+        "kind": "dock",
+        "id": "50",
+        "fingerprint": "bfcb65764737c542999bb5924d06f41fa101cd2c9206d4be6205e1cb7addb5f7"
+      },
+      "decision": "import",
+      "destination": "it",
+      "taxonomy": {
+        "genres": [
+          "Technical Guide"
+        ],
+        "tags": [
+          "tech:nodejs",
+          "tech:typescript",
+          "topic:message-queues"
+        ],
+        "customFields": {}
+      },
+      "metadataPatch": {},
+      "reason": "Praktyczny podręcznik tworzenia kolejek komunikatów w Node.js.",
+      "evidence": [
+        "Opis wydawcy w przykładzie syntetycznym"
+      ],
+      "reviewRequired": false,
+      "uncertainty": "low"
+    }
+  ]
+}

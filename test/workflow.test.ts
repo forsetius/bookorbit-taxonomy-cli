@@ -1,0 +1,254 @@
+import { strict as assert } from 'node:assert';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { z } from 'zod';
+import { ApiClient, ApiError } from '../src/api-client.ts';
+import { BookOrbit } from '../src/bookorbit.ts';
+import type { Library } from '../src/bookorbit.ts';
+import { discover } from '../src/discovery.ts';
+import { audit, snapshot } from '../src/inventory.ts';
+import { writeJson } from '../src/json-output.ts';
+import { validatePlan } from '../src/plan.ts';
+import { dryRun } from '../src/preflight.ts';
+import { snapshotSchema } from '../src/records.ts';
+
+const origin = 'http://bookorbit.example';
+const secret = 'bok_synthetic_bookorbit_secret';
+const library: Library = {
+  id: 21, name: 'Informatyka', organizationMode: 'book_per_folder', folders: [{ id: 22, path: '/books/it' }],
+  allowedFormats: ['epub', 'pdf'], readOnly: false,
+};
+const dock = {
+  id: 50, status: 'ready', updatedAt: '2026-12-19T10:00:00.000Z', fileName: 'Practical Event Queues',
+  fileSize: 85, format: 'epub', targetLibraryId: null, targetFolderId: null,
+  embeddedMetadata: { title: 'Practical Event Queues', authors: ['Ada Example'], language: 'en', isbn10: '0306406152' },
+  selectedMetadata: null, fetchedMetadata: null,
+  unitFiles: [
+    { fileName: 'Queues.epub', format: 'epub', fileSize: 40, role: 'content', sortOrder: 1 },
+    { fileName: 'Queues.pdf', format: 'pdf', fileSize: 30, role: 'content', sortOrder: 2 },
+    { fileName: 'metadata.opf', format: null, fileSize: 15, role: 'metadata', sortOrder: 3 },
+  ],
+};
+const book = {
+  id: 70, libraryId: 21, status: 'ready', title: 'Another Book', authors: [{ name: 'Author Example' }],
+  description: `Synthetic payload contains ${secret}`,
+  genres: ['Bestseller'], tags: [], customMetadata: [], lockedFields: [],
+  files: [{ id: 80, format: 'epub', role: 'primary', sizeBytes: 120, filename: 'Another Book.epub' }],
+};
+
+function fixture(context: TestContext) {
+  const calls: string[] = [];
+  const state = {
+    library,
+    dock,
+    dockListExtra: [{ ...dock, id: 51, embeddedMetadata: { title: 'Unrelated title', authors: [] } }],
+    book,
+    bookCards: [{ id: book.id, title: book.title, authors: ['Author Example'], status: book.status, isbn13: '9781234567897' }],
+  };
+  context.mock.method(globalThis, 'fetch', async (input: URL, init: RequestInit) => {
+    const url = new URL(input);
+    const method = init.method ?? 'GET';
+    assert.equal(url.origin, origin);
+    assert.equal(init.redirect, 'manual');
+    assert.equal(new Headers(init.headers).get('X-Api-Key'), url.pathname === '/api/docs-json' ? null : secret);
+    calls.push(`${method} ${url.pathname}`);
+    if (method === 'POST') assert.equal(url.pathname, '/api/v1/libraries/21/books');
+    else assert.equal(method, 'GET');
+
+    switch (url.pathname) {
+      case '/api/docs-json':
+        return Response.json({ openapi: '3.0.0', info: { version: '3.13.0' }, paths: {
+          '/api/v1/book-dock/finalize': { post: {} },
+        } });
+      case '/api/v1/auth/me':
+        return Response.json({ authenticationMethod: 'api_key', permissions: ['book_dock_access'], email: 'private@example.test' });
+      case '/api/v1/libraries':
+        return Response.json([state.library]);
+      case '/api/v1/book-dock/files': {
+        const page = Number(url.searchParams.get('page'));
+        const size = Number(url.searchParams.get('limit'));
+        const items = [state.dock, ...state.dockListExtra];
+        return Response.json({ items: items.slice((page - 1) * size, page * size), page, size, total: items.length });
+      }
+      case '/api/v1/book-dock/files/50':
+        return Response.json(state.dock);
+      case '/api/v1/libraries/21/books': {
+        const query = JSON.parse(String(init.body));
+        assert.equal(query.collapseSeries, false);
+        assert.equal(query.collapseLinked, false);
+        const { page, size } = query.pagination;
+        const items = state.bookCards.slice(page * size, (page + 1) * size);
+        return Response.json({ items, page, size, total: state.bookCards.length });
+      }
+      case '/api/v1/books/70':
+        return Response.json(state.book);
+      case '/api/v1/custom-metadata/fields/active':
+        return Response.json([]);
+      case '/api/v1/custom-metadata/fields':
+      case '/api/v1/book-dock/docks/admin':
+        return Response.json({ message: 'Forbidden' }, { status: 403 });
+      case '/api/v1/book-dock/settings':
+        return Response.json({ bookDockPath: '/incoming', autoFinalizeEnabled: true, unsortedAutoJoin: true });
+      default:
+        return Response.json({ error: 'Unexpected endpoint' }, { status: 404 });
+    }
+  });
+  return { api: new BookOrbit(new ApiClient(origin, secret)), calls, state };
+}
+
+test('Doctor distinguishes verified reads, insufficient permissions and documented writes', async (context) => {
+  const { api, calls } = fixture(context);
+  const report = await discover(api);
+  assert.equal(report.connection.usable, true);
+  assert.equal(report.serverVersion, '3.13.0');
+  assert.equal(report.capabilities.dockList.total, 2);
+  assert.equal(report.capabilities.dockDetail.status, 'verified');
+  assert.equal(report.capabilities.bookDetail.status, 'verified');
+  assert.equal(report.capabilities.fieldDefinitions.status, 'forbidden');
+  assert.equal(report.capabilities.writes.find((route) => route.path.endsWith('/finalize'))?.status, 'documented-only');
+  assert(report.configurationIssues.includes('unsorted-auto-join-enabled'));
+  assert.equal(report.libraries.find((entry) => entry.key === 'it')?.folderId, 22);
+  assert(!JSON.stringify(report).includes('private@example.test'));
+  assert(!calls.some((call) => call.startsWith('PATCH')));
+});
+
+test('inventory and audit preserve formats, paginate Dock and redact credentials', async (context) => {
+  const { api, calls, state } = fixture(context);
+  const directory = await mkdtemp(join(tmpdir(), 'bookorbit-taxonomy-test-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, 'inventory.json');
+  let exported = 0;
+  await writeJson(snapshot(api, await api.libraries(), 'inventory', () => true, (total) => { exported = total; }), file);
+  const raw = await readFile(file, 'utf8');
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert(!raw.includes(secret));
+  const parsed = snapshotSchema.parse(JSON.parse(raw));
+  assert.equal(exported, 3);
+  assert.equal(parsed.records[0]?.files.length, 3);
+  assert.deepEqual(parsed.records[0]?.files.map((entry) => entry.format), ['epub', 'pdf', null]);
+  assert.match(parsed.records[2]?.metadata.description ?? '', /\[REDACTED\]/);
+
+  const firstItem = state.dockListExtra[0];
+  assert(firstItem);
+  state.dockListExtra = Array.from({ length: 101 }, (_, index) => ({ ...firstItem, id: 51 + index }));
+  let records = 0;
+  for await (const _record of api.dockRecords()) records++;
+  assert.equal(records, 102);
+
+  const report = await audit(api);
+  assert.equal(report.summary.dockEntries, 102);
+  assert.equal(report.summary.books, 1);
+  assert(report.findings.some((item) => item.source.kind === 'book' && item.taxonomyIssues.length === 1 && item.fileIssues.length === 0));
+  assert(calls.includes('POST /api/v1/libraries/21/books'));
+});
+
+test('dry-run reports exact changes, rejects stale sources, flags ISBN candidates and never mutates', async (context) => {
+  const { api, calls, state } = fixture(context);
+  let serialized = '';
+  for await (const chunk of snapshot(api, await api.libraries(), 'dock', () => true, () => undefined)) serialized += chunk;
+  const rawSnapshot: unknown = JSON.parse(serialized);
+  const exported = snapshotSchema.parse(rawSnapshot);
+  const ready = exported.records[0];
+  const skipped = exported.records[1];
+  assert(ready && skipped);
+  const { plan, issues } = validatePlan({
+    schemaVersion: 1, taxonomyVersion: '1.1', snapshotId: exported.snapshotId,
+    items: [
+      {
+        decision: 'import', source: ready.source, destination: 'it',
+        taxonomy: { genres: ['Technical Guide'], tags: ['tech:nodejs'], customFields: {} },
+        metadataPatch: { publisher: 'Synthetic Books' }, reason: 'Verified metadata', evidence: [], reviewRequired: false,
+      },
+      { decision: 'skip', source: skipped.source, reason: 'Outside this batch', evidence: [], reviewRequired: false },
+    ],
+  });
+  assert.equal(issues.length, 0);
+  assert(plan);
+
+  const report = await dryRun(api, plan, rawSnapshot);
+  assert.equal(report.ok, true);
+  assert.equal(report.summary.ready, 1);
+  assert.equal(report.summary.skipped, 1);
+  assert.deepEqual(report.items[0]?.changes?.map((change) => change.field), ['genres', 'tags', 'publisher']);
+
+  state.bookCards[0] = { ...state.bookCards[0]!, isbn13: '9780306406157' };
+  const duplicate = await dryRun(api, plan, rawSnapshot);
+  assert.equal(duplicate.ok, false);
+  assert.equal(duplicate.items[0]?.duplicateMatches?.[0]?.signal, 'isbn:9780306406157');
+  assert.equal(duplicate.summary.conflict, 1);
+
+  state.dock = { ...state.dock, updatedAt: '2026-12-19T12:00:00.000Z' };
+  const stale = await dryRun(api, plan, rawSnapshot);
+  assert(stale.items[0]?.issues?.some((issue) => issue.field === 'source.fingerprint'));
+  assert(calls.every((call) => call.startsWith('GET ') || call === 'POST /api/v1/libraries/21/books'));
+});
+
+test('client refuses redirects and does not retry authentication failures', async (context) => {
+  let responseStatus = 302;
+  const requests = context.mock.method(globalThis, 'fetch', async (input: URL, init: RequestInit) => {
+    assert.equal(new URL(input).origin, origin);
+    assert.equal(init.redirect, 'manual');
+    return Response.json({ key: secret }, { status: responseStatus, headers: { location: 'https://other.example/' } });
+  });
+  const api = new ApiClient(origin, secret);
+  const request = () => api.read('/api/v1/libraries', z.unknown());
+  for (const status of [302, 401, 403]) {
+    responseStatus = status;
+    await assert.rejects(request, (error) => error instanceof ApiError && error.status === status && !error.message.includes(secret));
+  }
+  assert.equal(requests.mock.callCount(), 3);
+  await assert.rejects(() => api.read('https://other.example/api/v1/libraries', z.unknown()), /configured origin/);
+  await assert.rejects(() => api.read('/api/v1/book-dock/finalize', z.unknown(), { bookQuery: {} }), /only enabled/);
+  assert.equal(requests.mock.callCount(), 3);
+});
+
+test('transient HTTP status is retried up to a bounded success', async (context) => {
+  const statuses = [429, 503, 200];
+  const requests = context.mock.method(globalThis, 'fetch', async () => Response.json(
+    { count: 1 }, { status: statuses.shift(), headers: { 'Retry-After': '0' } },
+  ));
+  const api = new ApiClient(origin, secret);
+  assert.deepEqual(await api.read('/api/v1/libraries', z.object({ count: z.number() })), { count: 1 });
+  assert.equal(requests.mock.callCount(), 3);
+});
+
+test('normalization detects a missing field definition and allows a read-only key to preview taxonomic changes', async (context) => {
+  const { api, state } = fixture(context);
+  state.library = { ...library, name: 'Literatura faktu', folders: [{ id: 22, path: '/books/nonfiction' }], accessLevel: 'viewer' };
+  let serialized = '';
+  for await (const chunk of snapshot(api, await api.libraries(), 'books', () => true, () => undefined)) serialized += chunk;
+  const rawSnapshot: unknown = JSON.parse(serialized);
+  const exported = snapshotSchema.parse(rawSnapshot);
+  const source = exported.records[0]?.source;
+  assert(source);
+
+  const validated = validatePlan({
+    schemaVersion: 1, taxonomyVersion: '1.1', snapshotId: exported.snapshotId,
+    items: [{
+      decision: 'normalize', source, destination: 'nonfiction',
+      taxonomy: { genres: ['Popular Science'], tags: [], customFields: {} },
+      reason: 'Existing taxonomy correction', evidence: [], reviewRequired: false,
+    }],
+  });
+  assert(validated.plan);
+  assert.deepEqual(validated.issues, []);
+  const report = await dryRun(api, validated.plan, rawSnapshot);
+  assert.equal(report.summary.ready, 1);
+  assert(report.items[0]?.warnings?.some((warning) => warning.includes('viewer access')));
+
+  const item = validated.plan.items[0];
+  assert(item?.decision === 'normalize');
+  const customFieldPlan = { ...validated.plan, items: [{
+    ...item, taxonomy: { ...item.taxonomy, customFields: { discipline: 'Astronomy' } },
+  }] };
+  const missingDefinition = await dryRun(api, customFieldPlan, rawSnapshot);
+  assert(missingDefinition.items[0]?.issues?.some((issue) => issue.field === 'customFields.discipline'));
+
+  state.library = { ...state.library, id: 99 };
+  const changed = await dryRun(api, validated.plan, rawSnapshot);
+  assert.equal(changed.summary.conflict, 1);
+  assert(changed.items[0]?.issues?.some((issue) => issue.message.includes('changed since export')));
+});
