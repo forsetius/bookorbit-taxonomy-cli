@@ -223,6 +223,10 @@ export class BookOrbit {
     }));
   }
 
+  appInfo() {
+    return this.client.read('/api/v1/app-info', z.object({ version: z.string().regex(/^v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/) }));
+  }
+
   libraries() {
     return this.client.read('/api/v1/libraries', z.array(librarySchema));
   }

@@ -83,7 +83,7 @@ const documentedWritePaths = [
 ] as const;
 
 export async function discover(bookOrbit: BookOrbit) {
-  const [auth, libraries, dock, activeFields, fields, dockSettings, libraryDocks, openApi] = await Promise.all([
+  const [auth, libraries, dock, activeFields, fields, dockSettings, libraryDocks, openApi, appInfo, importFormats] = await Promise.all([
     probe(() => bookOrbit.auth()),
     probe(() => bookOrbit.libraries()),
     probe(() => bookOrbit.dockPage(1, 1)),
@@ -92,6 +92,8 @@ export async function discover(bookOrbit: BookOrbit) {
     probe(() => bookOrbit.dockSettings()),
     probe(() => bookOrbit.libraryDocks()),
     probe(() => bookOrbit.openApi()),
+    probe(() => bookOrbit.appInfo()),
+    probe(() => bookOrbit.importFormats()),
   ]);
   const mappings = libraries.status === 'verified' ? mapLibraries(libraries.value) : [];
   const firstLibrary = libraries.status === 'verified' ? libraries.value[0] : undefined;
@@ -113,6 +115,7 @@ export async function discover(bookOrbit: BookOrbit) {
   const settings = dockSettings.status === 'verified' ? dockSettings.value : undefined;
   const docks = libraryDocks.status === 'verified' ? libraryDocks.value : undefined;
   const options = openApi.status === 'verified' ? openApi.value : undefined;
+  const serverVersion = appInfo.status === 'verified' ? appInfo.value.version.replace(/^v/, '') : options?.info.version;
   const configurationIssues: string[] = [];
   if (settings?.bookDockPath !== undefined && settings.bookDockPath !== '/incoming') configurationIssues.push('unexpected-dock-path');
   if (settings?.autoFinalizeEnabled) configurationIssues.push('unsorted-auto-finalize-enabled');
@@ -128,10 +131,11 @@ export async function discover(bookOrbit: BookOrbit) {
     schemaVersion: 1,
     checkedAt: new Date().toISOString(),
     upstreamContract: 'v3.13.0',
-    serverVersion: options?.info.version ?? null,
+    serverVersion: serverVersion ?? null,
+    serverVersionSource: appInfo.status === 'verified' ? 'app-info' : options ? 'openapi' : null,
     openApiVersion: options?.openapi ?? null,
     connection: {
-      auth, libraries: visibility(libraries), openApi: visibility(openApi),
+      auth, libraries: visibility(libraries), openApi: visibility(openApi), appInfo: visibility(appInfo),
       usable: libraries.status === 'verified' && (auth.status !== 'verified' || auth.value.authenticationMethod === undefined ||
         auth.value.authenticationMethod === 'api_key'),
     },
@@ -149,6 +153,7 @@ export async function discover(bookOrbit: BookOrbit) {
       fieldDefinitions: visibility(fields),
       dockSettings: visibility(dockSettings),
       libraryDocks: visibility(libraryDocks),
+      importFormats,
       writes: documentedWritePaths.map(([method, path]) => ({
         method, path, status: options?.paths[path]?.[method.toLowerCase()] ? 'documented-only' : 'not-verified',
       })),

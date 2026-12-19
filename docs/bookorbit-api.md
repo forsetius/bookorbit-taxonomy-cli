@@ -9,6 +9,7 @@ Adapter opiera się na kodzie upstream oznaczonym tagiem **v3.13.0**. Polecenie 
 | `GET /api/docs-json` | Wersja serwera z `info.version` i wykaz operacji, jeśli włączono Swagger. |
 | `GET /api/v1/auth/me` | Metoda uwierzytelnienia i efektywne uprawnienia. Raport pomija dane profilu. |
 | `GET /api/v1/libraries` | Widoczne biblioteki, zagnieżdżone foldery, tryb grupowania, formaty i dostępne ustawienia plików. ID są pobierane przy każdym przebiegu. |
+| `GET /api/v1/app-info` | Wersja instalacji pokazywana przez `doctor`, również przy wyłączonym Swaggerze. |
 | `GET /api/v1/book-dock/files` | Kolejka z metadanymi osadzonymi, pobranymi i wybranymi. Strona zaczyna się od 1. Rozmiar strony do 100. Wiersze grupowe mają `unitFiles`. Gdy serwer raportuje tylko główny wpis, eksport sygnalizuje `dock-entry`. |
 | `GET /api/v1/book-dock/files/:id` | Ponowny odczyt konkretnego wpisu. Lista może dodatkowo zwrócić `alsoIn`, zmienną wskazówkę o duplikacie. |
 | `GET /api/v1/book-dock/settings`, `GET /api/v1/book-dock/docks/admin` | Ustawienia wspólne i per biblioteka. Odmowa dostępu jest widoczna w wyniku `doctor`. |
@@ -20,6 +21,8 @@ Adapter opiera się na kodzie upstream oznaczonym tagiem **v3.13.0**. Polecenie 
 Źródła kodu. [Library Controller](https://github.com/bookorbit/bookorbit/blob/v3.13.0/server/src/modules/library/library.controller.ts) · [BookQueryPipe](https://github.com/bookorbit/bookorbit/blob/v3.13.0/server/src/modules/book/pipes/book-query.pipe.ts) · [Book Controller](https://github.com/bookorbit/bookorbit/blob/v3.13.0/server/src/modules/book/book.controller.ts) · [Library Dock Controller](https://github.com/bookorbit/bookorbit/blob/v3.13.0/server/src/modules/book-dock/book-dock.controller.ts) · [Ustawienia Library Dock](https://github.com/bookorbit/bookorbit/blob/v3.13.0/server/src/modules/book-dock/library-dock.controller.ts) · [Custom Metadata Controller](https://github.com/bookorbit/bookorbit/blob/v3.13.0/server/src/modules/custom-metadata/custom-metadata.controller.ts) · [Swagger](https://github.com/bookorbit/bookorbit/blob/v3.13.0/server/src/swagger.ts)
 
 Raport `doctor` określa udane próby jako `verified`. Operacja odczytu szczegółów może mieć status `not-probed`, jeśli widoczna kolejka lub katalog nie zawiera przykładu. Ustawienia i pola zwracające `401`, `403` lub `404` są wskazywane osobno, bez eskalowania dostępu. Sprawdzenie z 19 grudnia 2026 r. na docelowym serwerze bez klucza dało `404` dla obu tras Swaggera oraz `401` dla `auth/me` i `libraries`. Późniejszy odczyt uwierzytelniony potwierdził odczyt potrzebnych danych i wersję v3.13.0 przez `/api/v1/app-info`. Moduł Swagger nadal odpowiadał `404`.
+
+`capabilities.importFormats` pokazuje odczytaną politykę zachowania formatów lub błąd dostępu do ustawienia.
 
 ## Kontrakt zapisu
 

@@ -47,6 +47,8 @@ function fixture(context: TestContext) {
     dockListExtra: [{ ...dock, id: 51, embeddedMetadata: { title: 'Unrelated title', authors: [] } }],
     book,
     autoFinalize: true,
+    openApiAvailable: true,
+    appInfoAvailable: true,
     bookCards: [{ id: book.id, title: book.title, authors: ['Author Example'], status: book.status, isbn13: '9781234567897' }],
   };
   context.mock.method(globalThis, 'fetch', async (input: URL, init: RequestInit) => {
@@ -61,9 +63,12 @@ function fixture(context: TestContext) {
 
     switch (url.pathname) {
       case '/api/docs-json':
-        return Response.json({ openapi: '3.0.0', info: { version: '3.13.0' }, paths: {
+        return state.openApiAvailable ? Response.json({ openapi: '3.0.0', info: { version: '3.13.0' }, paths: {
           '/api/v1/book-dock/finalize': { post: {} },
-        } });
+        } }) : new Response(null, { status: 404 });
+      case '/api/v1/app-info':
+        return state.appInfoAvailable ? Response.json({ version: 'v3.13.0', ignored: 'unrelated server details' })
+          : new Response(null, { status: 404 });
       case '/api/v1/auth/me':
         return Response.json({ authenticationMethod: 'api_key', permissions: ['book_dock_access'], email: 'private@example.test' });
       case '/api/v1/libraries':
@@ -111,6 +116,8 @@ test('Doctor distinguishes verified reads, insufficient permissions and document
   const report = await discover(api);
   assert.equal(report.connection.usable, true);
   assert.equal(report.serverVersion, '3.13.0');
+  assert.equal(report.serverVersionSource, 'app-info');
+  assert.deepEqual(report.capabilities.importFormats, { status: 'verified', value: { importFormats: 'all' } });
   assert.equal(report.capabilities.dockList.total, 2);
   assert.equal(report.capabilities.dockDetail.status, 'verified');
   assert.equal(report.capabilities.bookDetail.status, 'verified');
@@ -120,6 +127,20 @@ test('Doctor distinguishes verified reads, insufficient permissions and document
   assert.equal(report.libraries.find((entry) => entry.key === 'it')?.folderId, 22);
   assert(!JSON.stringify(report).includes('private@example.test'));
   assert(!calls.some((call) => call.startsWith('PATCH')));
+});
+
+test('doctor reads the version without Swagger and falls back when app info is unavailable', async (context) => {
+  const { api, state } = fixture(context);
+  state.openApiAvailable = false;
+  const withoutSwagger = await discover(api);
+  assert.equal(withoutSwagger.serverVersion, '3.13.0');
+  assert.equal(withoutSwagger.serverVersionSource, 'app-info');
+  assert.equal(withoutSwagger.connection.openApi.status, 'not-found');
+  state.openApiAvailable = true;
+  state.appInfoAvailable = false;
+  const withSwagger = await discover(api);
+  assert.equal(withSwagger.serverVersion, '3.13.0');
+  assert.equal(withSwagger.serverVersionSource, 'openapi');
 });
 
 test('inventory and audit preserve formats, paginate Dock and redact credentials', async (context) => {
