@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { readMoveSummary } from './move-stream.ts';
 import { recordIdSchema } from './records.ts';
 
 export class ApiError extends Error {
@@ -142,6 +143,26 @@ export class ApiClient {
       throw new ApiError('http', 'Book move preview', response.status);
     }
     return this.#responseJson(response, 'Book move preview', movePreviewSchema);
+  }
+
+  async moveBook(
+    recordId: string, target: DockTarget, receive: (response: { httpStatus: number; jobId?: string }) => Promise<void>,
+  ) {
+    const bookId = Number(recordIdSchema.parse(recordId));
+    const response = await this.#send('POST', '/api/v1/books/move', {
+      selection: { bookIds: [bookId] }, targetLibraryId: target.libraryId, targetFolderId: target.folderId, collisionPolicy: 'skip',
+    }, Math.max(this.#timeout, 120_000));
+    const job = z.uuid().safeParse(response.headers.get('x-bulk-run-id'));
+    await receive({ httpStatus: response.status, jobId: job.success ? job.data : undefined });
+    if (response.status !== 200 || !response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
+      await response.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    try {
+      return await readMoveSummary(response.body, bookId);
+    } catch {
+      throw new ApiError('schema', 'Book move progress', response.status);
+    }
   }
 
   async finalizeDockFile(recordId: string, target: DockTarget, joinBookId?: string) {

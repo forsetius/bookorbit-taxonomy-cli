@@ -115,14 +115,18 @@ node dist/cli.js attach --snapshot runs/001/inventory.json --dock 50 --book 100 
 
 Wykonanie korzysta z funkcji BookOrbit do dodania formatu do wskazanego rekordu. Przy `--execute --resume` CLI odczytuje Dock i docelową książkę, porównuje istniejące oraz nowe pliki i metadane. Dziennik wskazuje, czy finalizacja została wysłana. Po wysłaniu wznowienie nie wysyła jej ponownie.
 
-## Podgląd przeniesienia książki
+## Przeniesienie książki
 
-`move-preview` porównuje książkę ze snapshotem i prosi BookOrbit o podgląd przeniesienia do wskazanej biblioteki. Raport obejmuje docelową ścieżkę, konflikty, zmianę układu plików i ewentualne skutki dla dostępu. Zmiany wymagające przeglądu można rozstrzygnąć w interfejsie BookOrbit, który obsługuje również podgląd kolejki przenoszenia.
+`move-preview` porównuje książkę ze snapshotem i prosi BookOrbit o podgląd przeniesienia do wskazanej biblioteki. Raport obejmuje docelową ścieżkę, konflikty, zmianę układu plików i ewentualne skutki dla dostępu. `move` domyślnie działa tak samo. Po zatwierdzeniu podglądu `--execute` przenosi pojedynczą książkę, gdy BookOrbit nie wskazuje kolizji ani ostrzeżeń. Przy kolizji wykrytej już po podglądzie serwer pomija ruch.
 
 ```bash
 node dist/cli.js move-preview --snapshot runs/001/books.json --book 100 --to studies \
   --output runs/001/move-preview.json
+node dist/cli.js move --snapshot runs/001/books.json --book 100 --to studies --execute \
+  --output runs/001/move.json
 ```
+
+Wznowienie przez `--execute --resume` odczytuje rekord, ścieżkę i pliki bez ponownego zlecania przeniesienia. CLI może potwierdzić dokładny efekt także po utracie strumienia. Wynik `uncertain` pozostaje do sprawdzenia w interfejsie BookOrbit, gdzie widać kolejkę zadań.
 
 ## Format planu
 

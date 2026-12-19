@@ -7,6 +7,8 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { applyDockEvent, dockEventSchema } from './import-checkpoints.ts';
 import type { DockCheckpoint } from './import-checkpoints.ts';
+import { applyMoveEvent, moveEventSchema } from './move-checkpoints.ts';
+import type { MoveCheckpoint } from './move-checkpoints.ts';
 import { bookPatchSchema, validMetadataWrite } from './normalization.ts';
 import { canonicalJson, fingerprintSchema, recordIdSchema, recordSchema } from './records.ts';
 
@@ -41,7 +43,7 @@ const observationSchema = eventBase.extend({
 });
 
 const metadataEventSchema = z.discriminatedUnion('type', [intentSchema, responseSchema, observationSchema]);
-const eventSchema = z.union([metadataEventSchema, dockEventSchema]);
+const eventSchema = z.union([metadataEventSchema, dockEventSchema, moveEventSchema]);
 
 export type JournalRun = z.infer<typeof headerSchema>;
 type JournalEvent = z.infer<typeof eventSchema>;
@@ -56,9 +58,16 @@ function errorCode(error: unknown) {
   return error instanceof Error && 'code' in error ? error.code : undefined;
 }
 
-function applyEvent(checkpoints: Map<string, WriteCheckpoint>, dockCheckpoints: Map<string, DockCheckpoint>, event: JournalEvent) {
+function applyEvent(
+  checkpoints: Map<string, WriteCheckpoint>, dockCheckpoints: Map<string, DockCheckpoint>,
+  moveCheckpoints: Map<string, MoveCheckpoint>, event: JournalEvent,
+) {
   if ('dockId' in event) {
     applyDockEvent(dockCheckpoints, event);
+    return;
+  }
+  if ('moveBookId' in event) {
+    applyMoveEvent(moveCheckpoints, event);
     return;
   }
   const prior = checkpoints.get(event.bookId);
@@ -94,8 +103,9 @@ function parseJournal(contents: Buffer) {
   const run = header === undefined ? undefined : readJournalLine(header, headerSchema);
   const checkpoints = new Map<string, WriteCheckpoint>();
   const dockCheckpoints = new Map<string, DockCheckpoint>();
-  for (const line of lines) applyEvent(checkpoints, dockCheckpoints, readJournalLine(line, eventSchema));
-  return { run, checkpoints, dockCheckpoints, lastCompleteByte, incompleteTail: lastCompleteByte !== contents.length };
+  const moveCheckpoints = new Map<string, MoveCheckpoint>();
+  for (const line of lines) applyEvent(checkpoints, dockCheckpoints, moveCheckpoints, readJournalLine(line, eventSchema));
+  return { run, checkpoints, dockCheckpoints, moveCheckpoints, lastCompleteByte, incompleteTail: lastCompleteByte !== contents.length };
 }
 
 const journalSuffix = '.journal.jsonl';
@@ -195,6 +205,7 @@ export async function withJournal<Result>(
     path: string;
     checkpoints: ReadonlyMap<string, WriteCheckpoint>;
     dockCheckpoints: ReadonlyMap<string, DockCheckpoint>;
+    moveCheckpoints: ReadonlyMap<string, MoveCheckpoint>;
     record: (event: JournalEvent) => Promise<void>;
   }) => Promise<Result>,
 ) {
@@ -210,7 +221,7 @@ export async function withJournal<Result>(
     });
     try {
       if (!(await file.stat()).isFile()) throw new Error('The execution journal must be a regular file');
-      const { run: previousRun, checkpoints, dockCheckpoints, lastCompleteByte, incompleteTail } = parseJournal(await file.readFile());
+      const { run: previousRun, checkpoints, dockCheckpoints, moveCheckpoints, lastCompleteByte, incompleteTail } = parseJournal(await file.readFile());
       if (previousRun !== undefined && canonicalJson(previousRun) !== canonicalJson(run)) {
         throw new Error('Journal does not match the plan, snapshot or BookOrbit instance');
       }
@@ -229,9 +240,9 @@ export async function withJournal<Result>(
         }
       }
       return await operation({
-        path: canonicalPath, checkpoints, dockCheckpoints,
+        path: canonicalPath, checkpoints, dockCheckpoints, moveCheckpoints,
         record: async (event) => {
-          applyEvent(checkpoints, dockCheckpoints, event);
+          applyEvent(checkpoints, dockCheckpoints, moveCheckpoints, event);
           await append(file, event);
         },
       });
