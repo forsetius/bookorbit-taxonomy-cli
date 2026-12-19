@@ -21,6 +21,7 @@ interface ItemResult {
   decision: PlanItem['decision'];
   reason: string;
   evidence: string[];
+  uncertainty?: PlanItem['uncertainty'];
   status: Status;
   destination?: Change['destination'];
   target?: { libraryId: number; folderId?: number; folderPath?: string };
@@ -44,6 +45,7 @@ function describe(item: PlanItem) {
     decision: item.decision,
     reason: item.reason,
     evidence: item.evidence,
+    uncertainty: item.uncertainty,
     destination: isChange(item) ? item.destination : undefined,
   };
 }

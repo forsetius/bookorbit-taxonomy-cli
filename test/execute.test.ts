@@ -297,6 +297,7 @@ test('verification uses live reads, leaves journal bytes intact and reports unex
   assert.equal(report.ok, false);
   assert.equal(report.summary.verified, 1);
   assert.equal(report.summary.pending, 1);
+  assert.deepEqual(report.summary.byLibrary.nonfiction, { verified: 1, pending: 1 });
   assert.equal(report.items[0]?.filesUnchanged, true);
   assert.equal(report.items[0]?.observedFiles?.[0]?.format, 'epub');
   assert(report.items[0]?.changes?.some(({ field, matches }) => field === 'tags' && matches));
@@ -311,6 +312,25 @@ test('verification uses live reads, leaves journal bytes intact and reports unex
   assert(drift.items[0]?.issues?.some(({ field }) => field === 'metadata.tags'));
   assert.equal(calls.length, 1);
   assert.equal(await readFile(journalPath, 'utf8'), torn);
+});
+
+test('execution and verification report approved and review-required records per library with their rationale', async (context) => {
+  const { api, sourceSnapshot, plan, calls, journalPath } = await fixture(context, [40, 41]);
+  const [approved, review] = plan.items;
+  assert(approved?.decision === 'normalize' && review?.decision === 'normalize');
+  const reviewedPlan = { ...plan, items: [
+    approved,
+    { ...review, uncertainty: 'high' as const, reason: 'Unconfirmed edition', evidence: ['Check copyright date'] },
+  ] };
+  const run = await executePlan(api, reviewedPlan, sourceSnapshot, { journalPath, resume: false });
+  assert.deepEqual(run.summary.byLibrary.nonfiction, { verified: 1, 'review-required': 1 });
+  assert.equal(run.items[1]?.reason, 'Unconfirmed edition');
+  assert.deepEqual(run.items[1]?.evidence, ['Check copyright date']);
+  const report = await verifyRun(api, await readExecutionJournal(journalPath), reviewedPlan, sourceSnapshot);
+  assert.deepEqual(report.summary.byLibrary, run.summary.byLibrary);
+  assert.equal(report.items[1]?.uncertainty, 'high');
+  assert.equal(report.items[1]?.reason, run.items[1]?.reason);
+  assert.equal(calls.length, 1);
 });
 
 test('verification reconciles a lost response by readback and checks the journal fingerprints', async (context) => {

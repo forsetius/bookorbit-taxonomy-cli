@@ -10,6 +10,7 @@ import { needsReview, sourcesInSnapshot } from './plan.ts';
 import type { Plan, PlanIssue, compareChange } from './plan.ts';
 import { fingerprint, snapshotSchema } from './records.ts';
 import { taxonomyVersion } from './taxonomy-v1.1.ts';
+import type { LibraryKey } from './taxonomy-v1.1.ts';
 import { assertJournalSources, inspectWrite, observeBook } from './verify.ts';
 import type { CatalogRecord } from './records.ts';
 
@@ -18,7 +19,10 @@ type ExecutionStatus = 'verified' | 'unchanged' | 'skipped' | 'review-required' 
 interface ExecutionItem {
   source: Plan['items'][number]['source'];
   decision: Plan['items'][number]['decision'];
-  destination?: string;
+  destination?: LibraryKey;
+  reason: string;
+  evidence: string[];
+  uncertainty?: Plan['items'][number]['uncertainty'];
   status: ExecutionStatus;
   issues?: PlanIssue[];
   httpStatus?: number;
@@ -53,14 +57,21 @@ function executionReport(
   const counts: Record<ExecutionStatus, number> = {
     verified: 0, unchanged: 0, skipped: 0, 'review-required': 0, deferred: 0, conflict: 0, failed: 0, uncertain: 0,
   };
-  for (const item of items) counts[item.status]++;
+  const byLibrary: Partial<Record<LibraryKey, Partial<Record<ExecutionStatus, number>>>> = {};
+  for (const item of items) {
+    counts[item.status]++;
+    if (item.destination) {
+      const library = byLibrary[item.destination] ??= {};
+      library[item.status] = (library[item.status] ?? 0) + 1;
+    }
+  }
   const interrupted = options.signal?.aborted ?? false;
   return {
     schemaVersion: 1, taxonomyVersion, mode: 'execute', snapshotId: plan.snapshotId, checkedAt: now(),
     resumed: options.resume, interrupted, journalPath: options.journalPath, requestAttempts,
     ok: !interrupted && !issues.length && counts.failed === 0 && counts.conflict === 0 && counts.uncertain === 0,
     fileCoverage: 'API-reported file list, sizes and any hashes reported by BookOrbit',
-    summary: { planned: plan.items.length, ...counts },
+    summary: { planned: plan.items.length, ...counts, byLibrary },
     issues, items,
   };
 }
@@ -92,7 +103,10 @@ export async function executePlan(bookOrbit: BookOrbit, plan: Plan, value: unkno
     }
 
     for (const item of plan.items) {
-      const base = { source: item.source, decision: item.decision };
+      const base = {
+        source: item.source, decision: item.decision, reason: item.reason, evidence: item.evidence, uncertainty: item.uncertainty,
+        destination: item.decision === 'import' || item.decision === 'normalize' ? item.destination : undefined,
+      };
       if (item.decision === 'skip') { results.push({ ...base, status: 'skipped' }); continue; }
       if (needsReview(item)) { results.push({ ...base, status: 'review-required' }); continue; }
       if (item.decision === 'import') {

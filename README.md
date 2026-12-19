@@ -129,6 +129,8 @@ Skopiuj `snapshotId` i cały obiekt `source` z eksportu. Każde źródło może 
 
 Polecenia zwracają JSON na standardowe wyjście albo do pliku po `--output`. Podsumowania trafiają na standardowe wyjście błędów. Eksport plikowy powstaje atomowo po zakończeniu odczytu. Zmiana liczby rekordów lub powtórzenie ID podczas stronicowania przerywa eksport. Snapshot jest zapisem odczytów wykonanych w pewnym przedziale czasu, bez blokowania zmian na serwerze.
 
+Raporty wykonania i weryfikacji podają wyniki według bibliotek oraz zachowują powód decyzji, materiał źródłowy i poziom niepewności z planu. Pozycje `review` i `skip` bez biblioteki docelowej trafiają do podsumowania ogólnego.
+
 - Kod `0` oznacza ukończone polecenie. W dry-run planowe `skip`, `review` i `deferred` są odrębnymi wynikami i same nie zmieniają kodu wyjścia.
 - Kod `1` oznacza błąd techniczny, niepoprawny plan, konflikt lub zapis o niepotwierdzonym wyniku. `audit` zwraca `0`, gdy udało się zebrać wyniki, nawet jeśli raport zawiera problemy taksonomii.
 - Kod `2` oznacza niepoprawne użycie polecenia, np. `--resume` bez `--execute`.

@@ -71,6 +71,9 @@ export function assertJournalSources(plan: Plan, checkpoints: ReadonlyMap<string
 interface VerifiedItem {
   source: Plan['items'][number]['source'];
   decision: Plan['items'][number]['decision'];
+  reason: string;
+  evidence: string[];
+  uncertainty?: Plan['items'][number]['uncertainty'];
   status: Status;
   destination?: Normalization['destination'];
   title?: string | null;
@@ -97,6 +100,7 @@ async function verifyBook(
   const changes = compareChange(item, baseline, book);
   const details = {
     source: item.source, decision: item.decision, title: book?.metadata.title ?? baseline.metadata.title,
+    reason: item.reason, evidence: item.evidence, uncertainty: item.uncertainty,
     destination: item.destination, changes, expectedFiles: baseline.files, observedFiles: book?.files,
     observedFingerprint: book?.source.fingerprint, filesUnchanged: book && sameBookFiles(baseline, book),
     journalStatus: checkpoint?.observation?.status, httpStatus: checkpoint?.response?.httpStatus,
@@ -144,7 +148,10 @@ export async function verifyRun(
   const items: VerifiedItem[] = [];
   const records = new Map(snapshot.records.filter(({ source }) => source.kind === 'book').map((record) => [record.source.id, record]));
   for (const item of plan.items) {
-    const base = { source: item.source, decision: item.decision };
+    const base = {
+      source: item.source, decision: item.decision, reason: item.reason, evidence: item.evidence, uncertainty: item.uncertainty,
+      destination: item.decision === 'import' || item.decision === 'normalize' ? item.destination : undefined,
+    };
     if (item.decision === 'skip') { items.push({ ...base, status: 'skipped' }); continue; }
     if (needsReview(item)) { items.push({ ...base, status: 'review-required' }); continue; }
     if (item.decision === 'import') {
