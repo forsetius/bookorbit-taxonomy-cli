@@ -1,14 +1,17 @@
-import { ApiError } from './api-client.ts';
+import { ApiError, isExplicitWriteRejection } from './api-client.ts';
 import { BookOrbit } from './bookorbit.ts';
 import { mapLibraries } from './discovery.ts';
+import { executeImport } from './import.ts';
+import { assertDockJournalSources } from './import-checkpoints.ts';
 import { withJournal } from './journal.ts';
 import type { JournalRun } from './journal.ts';
 import { prepareNormalization } from './normalization.ts';
 import { needsReview, sourcesInSnapshot } from './plan.ts';
-import type { Plan, PlanIssue } from './plan.ts';
+import type { Plan, PlanIssue, compareChange } from './plan.ts';
 import { fingerprint, snapshotSchema } from './records.ts';
 import { taxonomyVersion } from './taxonomy-v1.1.ts';
 import { assertJournalSources, inspectWrite, observeBook } from './verify.ts';
+import type { CatalogRecord } from './records.ts';
 
 type ExecutionStatus = 'verified' | 'unchanged' | 'skipped' | 'review-required' | 'deferred' | 'conflict' | 'failed' | 'uncertain';
 
@@ -24,6 +27,10 @@ interface ExecutionItem {
   fileCount?: number;
   filesUnchanged?: boolean;
   changedFields?: string[];
+  bookId?: string;
+  expectedFiles?: CatalogRecord['files'];
+  observedFiles?: CatalogRecord['files'];
+  changes?: ReturnType<typeof compareChange>;
 }
 
 interface ExecuteOptions {
@@ -34,7 +41,6 @@ interface ExecuteOptions {
 }
 
 const now = () => new Date().toISOString();
-const refusedStatuses = new Set([400, 401, 403, 404, 405, 412, 415, 422, 429]);
 
 function executionReport(
   plan: Plan,
@@ -63,12 +69,6 @@ export async function executePlan(bookOrbit: BookOrbit, plan: Plan, value: unkno
   bookOrbit.client.assertCredentialFree([plan, snapshot]);
   const instanceId = fingerprint(bookOrbit.client.origin);
   const issues = sourcesInSnapshot(plan, snapshot, instanceId);
-  const active = plan.items.filter((item) => item.decision !== 'skip' && !needsReview(item));
-  for (const item of active) {
-    if (item.decision !== 'normalize') {
-      issues.push({ source: item.source, field: 'decision', message: 'Execution supports only normalization of existing books' });
-    }
-  }
   if (issues.length) return executionReport(plan, options, [], issues, 0);
 
   const run: JournalRun = {
@@ -76,6 +76,7 @@ export async function executePlan(bookOrbit: BookOrbit, plan: Plan, value: unkno
   };
   return withJournal(options.journalPath, run, options.resume, async (journal) => {
     assertJournalSources(plan, journal.checkpoints);
+    assertDockJournalSources(plan, journal.dockCheckpoints, snapshot);
 
     const results: ExecutionItem[] = [];
     let requestAttempts = 0;
@@ -93,6 +94,27 @@ export async function executePlan(bookOrbit: BookOrbit, plan: Plan, value: unkno
       const base = { source: item.source, decision: item.decision };
       if (item.decision === 'skip') { results.push({ ...base, status: 'skipped' }); continue; }
       if (needsReview(item)) { results.push({ ...base, status: 'review-required' }); continue; }
+      if (item.decision === 'import') {
+        const checkpoint = journal.dockCheckpoints.get(item.source.id);
+        const details = { ...base, destination: item.destination };
+        const readOnly = !!checkpoint?.verified || (!!checkpoint?.post && !isExplicitWriteRejection(checkpoint.postResponse?.httpStatus)) ||
+          (!!checkpoint?.finalizing && !checkpoint.finalization);
+        if (options.signal?.aborted || (!readOnly && (halted || (options.limit !== undefined && selected >= options.limit)))) {
+          results.push({ ...details, status: 'deferred' });
+          continue;
+        }
+        if (!readOnly) selected++;
+        const result = await executeImport(bookOrbit, plan, item, snapshot, {
+          checkpoint: () => journal.dockCheckpoints.get(item.source.id),
+          record: journal.record,
+          requestStarted: () => { requestAttempts++; },
+          signal: options.signal,
+        });
+        const status = result.status === 'pending' ? 'uncertain' : result.status;
+        results.push({ ...details, ...result, status, reconciled: !!checkpoint });
+        if (status === 'failed' || status === 'uncertain' || status === 'conflict' && !!result.bookId) halted = true;
+        continue;
+      }
       if (item.decision !== 'normalize') continue;
       const normalized = { ...base, destination: item.destination };
       const bookId = item.source.id;
@@ -168,7 +190,7 @@ export async function executePlan(bookOrbit: BookOrbit, plan: Plan, value: unkno
           if (!(error instanceof ApiError)) throw error;
         }
       }
-      const outcome = interruptedBeforeRequest || (httpStatus !== undefined && refusedStatuses.has(httpStatus)) ? 'rejected'
+      const outcome = interruptedBeforeRequest || isExplicitWriteRejection(httpStatus) ? 'rejected'
         : httpStatus !== undefined && httpStatus >= 200 && httpStatus < 300 ? 'accepted' : 'uncertain';
       const response = { type: 'metadata-response' as const, at: now(), bookId, outcome, httpStatus } as const;
       await journal.record(response);

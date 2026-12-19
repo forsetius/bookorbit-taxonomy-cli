@@ -245,7 +245,7 @@ test('interruption completes an in-flight write and leaves the next book for res
   assert.deepEqual(calls.map(({ id }) => id), [40, 41]);
 });
 
-test('stale sources, active file operations, and actionable imports are blocked before a PATCH', async (context) => {
+test('stale sources and active file operations are blocked before a metadata PATCH', async (context) => {
   const { api, sourceSnapshot, plan, state, books, calls, journalPath } = await fixture(context, [40, 41]);
   state.library.fileWriteEnabled = true;
   const changed = books.get(40);
@@ -255,17 +255,6 @@ test('stale sources, active file operations, and actionable imports are blocked 
   assert.equal(result.summary.conflict, 2);
   assert(result.items[0]?.issues?.some(({ field }) => field === 'source.fingerprint'));
   assert(result.items[1]?.issues?.some(({ message }) => message.includes('file write and rename')));
-  assert.equal(calls.length, 0);
-
-  const first = plan.items[0];
-  const bookRecord = sourceSnapshot.records[0];
-  assert(first?.decision === 'normalize' && bookRecord);
-  const { source: sourceReference, ...fields } = bookRecord;
-  const dock = createRecord('dock', Number(sourceReference.id), fields);
-  const importPlan = { ...plan, items: [{ ...first, decision: 'import' as const, source: { ...dock.source, kind: 'dock' as const } }] };
-  const importSnapshot = { ...sourceSnapshot, records: [dock] };
-  const refused = await executePlan(api, importPlan, importSnapshot, { journalPath, resume: false });
-  assert(refused.issues.some(({ field }) => field === 'decision'));
   assert.equal(calls.length, 0);
 });
 

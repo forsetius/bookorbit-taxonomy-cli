@@ -19,7 +19,7 @@ const origin = 'http://bookorbit.example';
 const secret = 'bok_synthetic_bookorbit_secret';
 const library: Library = {
   id: 21, name: 'Informatyka', organizationMode: 'book_per_folder', folders: [{ id: 22, path: '/books/it' }],
-  allowedFormats: ['epub', 'pdf'], readOnly: false,
+  allowedFormats: ['epub', 'pdf'], readOnly: false, fileWriteEnabled: false, fileRenameEnabled: false,
 };
 const dock = {
   id: 50, status: 'ready', updatedAt: '2026-12-19T10:00:00.000Z', fileName: 'Practical Event Queues',
@@ -46,6 +46,7 @@ function fixture(context: TestContext) {
     dock,
     dockListExtra: [{ ...dock, id: 51, embeddedMetadata: { title: 'Unrelated title', authors: [] } }],
     book,
+    autoFinalize: true,
     bookCards: [{ id: book.id, title: book.title, authors: ['Author Example'], status: book.status, isbn13: '9781234567897' }],
   };
   context.mock.method(globalThis, 'fetch', async (input: URL, init: RequestInit) => {
@@ -55,7 +56,7 @@ function fixture(context: TestContext) {
     assert.equal(init.redirect, 'manual');
     assert.equal(new Headers(init.headers).get('X-Api-Key'), url.pathname === '/api/docs-json' ? null : secret);
     calls.push(`${method} ${url.pathname}`);
-    if (method === 'POST') assert.equal(url.pathname, '/api/v1/libraries/21/books');
+    if (method === 'POST') assert(['/api/v1/libraries/21/books', '/api/v1/book-dock/finalize/preview'].includes(url.pathname));
     else assert.equal(method, 'GET');
 
     switch (url.pathname) {
@@ -91,7 +92,13 @@ function fixture(context: TestContext) {
       case '/api/v1/book-dock/docks/admin':
         return Response.json({ message: 'Forbidden' }, { status: 403 });
       case '/api/v1/book-dock/settings':
-        return Response.json({ bookDockPath: '/incoming', autoFinalizeEnabled: true, unsortedAutoJoin: true });
+        return Response.json({
+          bookDockPath: '/incoming', autoFinalizeEnabled: state.autoFinalize, unsortedAutoJoin: true, unsortedKeepOriginal: false,
+        });
+      case '/api/v1/admin/book-request-automation':
+        return Response.json({ importFormats: 'all' });
+      case '/api/v1/book-dock/finalize/preview':
+        return Response.json({ total: 1, ready: 1, items: [{ fileId: 50, status: 'ready', libraryId: 21 }] });
       default:
         return Response.json({ error: 'Unexpected endpoint' }, { status: 404 });
     }
@@ -147,6 +154,7 @@ test('inventory and audit preserve formats, paginate Dock and redact credentials
 
 test('dry-run reports exact changes, rejects stale sources, flags ISBN candidates and never mutates', async (context) => {
   const { api, calls, state } = fixture(context);
+  state.autoFinalize = false;
   let serialized = '';
   for await (const chunk of snapshot(api, await api.libraries(), 'dock', () => true, () => undefined)) serialized += chunk;
   const rawSnapshot: unknown = JSON.parse(serialized);
@@ -183,7 +191,8 @@ test('dry-run reports exact changes, rejects stale sources, flags ISBN candidate
   state.dock = { ...state.dock, updatedAt: '2026-12-19T12:00:00.000Z' };
   const stale = await dryRun(api, plan, rawSnapshot);
   assert(stale.items[0]?.issues?.some((issue) => issue.field === 'source.fingerprint'));
-  assert(calls.every((call) => call.startsWith('GET ') || call === 'POST /api/v1/libraries/21/books'));
+  assert(calls.every((call) => call.startsWith('GET ') ||
+    ['POST /api/v1/libraries/21/books', 'POST /api/v1/book-dock/finalize/preview'].includes(call)));
 });
 
 test('client refuses redirects and does not retry authentication failures', async (context) => {

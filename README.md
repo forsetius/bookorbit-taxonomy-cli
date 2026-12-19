@@ -2,7 +2,7 @@
 
 Lokalne narzędzie do inwentaryzacji BookOrbit i przygotowania planów porządkowania metadanych według taksonomii `bookorbit-taxonomy` v1.1. Agent klasyfikuje konkretne wydania na podstawie eksportu. CLI sprawdza słowniki, porównuje plan ze snapshotem i bieżącym stanem serwera oraz pokazuje proponowane zmiany.
 
-`apply` domyślnie wykonuje dry-run. Z flagą `--execute` zapisuje metadane istniejących książek z decyzją `normalize` i weryfikuje je odczytem. Import z Docka pozostaje dostępny w dry-run.
+`apply` domyślnie wykonuje dry-run. Z flagą `--execute` wykonuje zatwierdzone decyzje `normalize` dla istniejących książek i `import` dla pozycji z Library Dock. Po każdej operacji odczytuje wynik.
 
 ## Instalacja
 
@@ -22,7 +22,7 @@ test -e .env || install -m 600 .env.example .env
 
 `BOOKORBIT_BASE_URL` przyjmuje adres serwera z portem oraz opcjonalnym sufiksem `/api/v1`. Zmienne środowiskowe mają pierwszeństwo przed `.env` z bieżącego katalogu. Klucz trafia jako `X-Api-Key` wyłącznie do API skonfigurowanego serwera. Zarówno `.env`, jak i katalog `runs/` są ignorowane przez Git. JSON zawiera metadane prywatnego katalogu, więc udostępniaj tylko potrzebny raport bądź snapshot.
 
-Klucz tylko do odczytu wystarcza do diagnostyki i dry-run. Wykonanie wymaga dostępu **Read and write**, uprawnienia `library_edit_metadata` oraz dostępu do normalizowanej biblioteki. Zakres bibliotek i uprawnienia klucza określają widoczność danych. Szczegóły ustawień Docka i pełne definicje pól podlegają osobnym uprawnieniom, które sprawdza `doctor`. [Dokumentacja kluczy BookOrbit](https://github.com/bookorbit/bookorbit/blob/v3.13.0/docs/API_KEYS.md)
+Klucz tylko do odczytu wystarcza do diagnostyki i dry-run normalizacji. Dry-run importu potrzebuje dostępu do ustawień oraz podglądu finalizacji Docka. Wykonanie wymaga klucza **Read and write**, dostępu do biblioteki docelowej i uprawnień do odpowiednich operacji Docka oraz edycji metadanych. Zakres bibliotek klucza określa widoczność danych. [Dokumentacja kluczy BookOrbit](https://github.com/bookorbit/bookorbit/blob/v3.13.0/docs/API_KEYS.md)
 
 ## Praca z agentem
 
@@ -55,13 +55,13 @@ Klucz tylko do odczytu wystarcza do diagnostyki i dry-run. Wykonanie wymaga dost
 
    `validate` działa offline. Opcjonalny snapshot pozwala sprawdzić identyfikatory i fingerprinty źródeł. Dry-run wymaga snapshotu i uwierzytelnionego połączenia. Bez `--snapshot` szuka pasującego `inventory.json`, `dock.json` lub `books.json` obok planu. `--limit N` ogranicza liczbę pozycji poddanych sprawdzeniu online. Pozostałe propozycje mają status `deferred`.
 
-   Dry-run porównuje źródło ze snapshotem, sprawdza bieżące ID biblioteki i folderu oraz pokazuje różnice w metadanych. Dla importu sprawdza również widoczne wpisy Docka i karty katalogowe. Status `ready` oznacza zgodność w ramach tych odczytów. Uprawnienie do zapisu, zachowanie finalizacji i kompletność plików po przeniesieniu wymagają osobnego sprawdzenia.
+   Dry-run porównuje źródło ze snapshotem, sprawdza bieżące ID biblioteki i folderu oraz pokazuje różnice w metadanych. Dla importu sprawdza widoczne wpisy Docka i karty katalogowe, politykę zachowania formatów oraz podgląd finalizacji BookOrbit. Status `ready` oznacza, że te kontrole przeszły.
 
 Klucze bibliotek to `fiction`, `nonfiction`, `studies`, `guides`, `it`, `rpg`, `comics` i `magazines`. Eksport wyszukuje bibliotekę po jednoznacznej nazwie. Dry-run importu wymaga także zgodności folderu z mapowaniem taksonomii. Rozbieżności są widoczne w `doctor`.
 
 ## Wykonanie i wznawianie normalizacji
 
-Po sprawdzeniu dry-run uruchom zatwierdzony plan dla istniejących książek. Decyzje `review`, `skip` oraz pozycje wymagające przeglądu są pomijane. Obecność pozycji `import` gotowej do wykonania blokuje cały zapis.
+Po sprawdzeniu dry-run uruchom zatwierdzony plan dla istniejących książek. Decyzje `review`, `skip` oraz pozycje wymagające przeglądu są pomijane.
 
 ```bash
 node dist/cli.js apply --plan runs/001/plan.json --snapshot runs/001/books.json \
@@ -76,9 +76,24 @@ node dist/cli.js apply --plan runs/001/plan.json --snapshot runs/001/books.json 
 - `--limit` wybiera maksymalną liczbę nowych lub jednoznacznie odrzuconych pozycji w danym przebiegu. `--resume` ponownie sprawdza wcześniejsze wyniki i obejmuje kolejną porcję. Potwierdzony zapis kończy się bez dodatkowego PATCH. Po przerwaniu po wysłaniu żądania CLI uzgadnia wynik odczytem. Wynik `uncertain` wymaga sprawdzenia i nie powoduje ponowienia zapisu. Po jednoznacznym odrzuceniu i odczycie niezmienionego źródła jawne `--resume` może spróbować ponownie.
 - Ctrl+C zatrzymuje wybieranie kolejnych pozycji i pozwala domknąć bieżący punkt kontrolny. Przywracanie danych po zmianie planuje się na podstawie stanu zapisanego w dzienniku.
 
+## Import z Library Dock
+
+Po zatwierdzeniu dry-run wykonaj pierwszy import na kopii testowej. Raport pokazuje stan `Keep originals`. Gdy opcja jest wyłączona, BookOrbit przenosi pliki do biblioteki. Własną kopię źródłową zachowaj poza importowaną jednostką.
+
+```bash
+node dist/cli.js apply --plan runs/001/plan.json --snapshot runs/001/dock.json \
+  --execute --limit 1 --output runs/001/apply.json
+node dist/cli.js apply --plan runs/001/plan.json --snapshot runs/001/dock.json \
+  --execute --resume --limit 1 --output runs/001/resume.json
+```
+
+- CLI sprawdza aktualność źródła, auto-finalizację, dopuszczalne formaty, duplikaty oraz podgląd BookOrbit. Dla kilku plików wymaga biblioteki w trybie folder jako książka. POBI i sugestie scalenia trafiają do ręcznego przeglądu.
+- CLI zapisuje cel i wybrane metadane w Docku, odczytuje wynik, sprawdza podgląd ponownie i wysyła finalizację dla jednego ID. Po potwierdzeniu ID nowej książki odczytuje jej pliki i uzupełnia pola własne oraz pozostałe zmiany z planu. Weryfikacja obejmuje role, formaty i dostępne rozmiary raportowane przez API.
+- Wznowienie kontynuuje od potwierdzonego etapu. Po utracie odpowiedzi finalizacji lub samym HTTP 202 pokazuje `uncertain`. BookOrbit 3.13 zwraca wynik synchronicznie, więc w tych przypadkach potrzebne jest sprawdzenie wyniku w BookOrbit. Żądanie finalizacji nie jest ponawiane.
+
 ## Weryfikacja przebiegu
 
-`verify` porównuje plan i zapisane punkty kontrolne z aktualnym odczytem książek. Pokazuje wartości oczekiwane i odczytane, listy plików oraz pozycje oczekujące lub rozbieżne. Wywołuje wyłącznie żądania GET. Czyta dziennik bez przejmowania blokady wykonania i bez zmian w plikach przebiegu. Opcjonalne `--output` zapisuje osobny raport.
+`verify` porównuje plan i zapisane punkty kontrolne z aktualnym odczytem BookOrbit. Przy imporcie odczytuje książkę według ID zapisanego w dzienniku i sprawdza stan pozycji w Docku. Pokazuje wartości oczekiwane i odczytane, listy plików oraz pozycje oczekujące lub rozbieżne. Wywołuje wyłącznie żądania GET. Opcjonalne `--output` zapisuje osobny raport.
 
 ```bash
 node dist/cli.js verify --run runs/001 --output runs/001/verify.json

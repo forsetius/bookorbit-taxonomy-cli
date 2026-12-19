@@ -1,0 +1,115 @@
+import { z } from 'zod';
+import { dockFinalizeResultSchema, isExplicitWriteRejection } from './api-client.ts';
+import { bookPatchSchema } from './normalization.ts';
+import { needsReview } from './plan.ts';
+import type { Change, Plan } from './plan.ts';
+import { canonicalJson, fingerprintSchema, recordFingerprint, recordIdSchema, recordSchema, snapshotSchema } from './records.ts';
+
+const event = z.strictObject({ at: z.iso.datetime(), dockId: recordIdSchema });
+const databaseId = z.int().positive();
+const httpStatus = z.int().min(100).max(599).optional();
+const stage = event.extend({
+  type: z.literal('dock-stage-requested'),
+  before: recordSchema,
+  target: z.strictObject({ libraryId: databaseId, folderId: databaseId }),
+  selectedFingerprint: fingerprintSchema,
+  unchangedLayersFingerprint: fingerprintSchema,
+});
+const staged = event.extend({ type: z.literal('dock-staged'), fingerprint: fingerprintSchema });
+const stageResponse = event.extend({ type: z.literal('dock-stage-response'), httpStatus });
+const finalize = event.extend({ type: z.literal('dock-finalize-requested') });
+const finalization = event.extend({
+  type: z.literal('dock-finalize-response'),
+  httpStatus,
+  result: dockFinalizeResultSchema.optional(),
+  jobId: z.union([databaseId, z.string().regex(/^[A-Za-z0-9_-]{1,80}$/)]).optional(),
+  existingTarget: z.boolean().optional(),
+});
+const post = event.extend({
+  type: z.literal('dock-post-requested'),
+  before: recordSchema,
+  patch: bookPatchSchema,
+  lockedFields: z.array(z.string()).optional(),
+});
+const postResponse = event.extend({ type: z.literal('dock-post-response'), httpStatus });
+const verified = event.extend({ type: z.literal('dock-verified'), book: recordSchema });
+
+export const dockEventSchema = z.discriminatedUnion('type', [stage, stageResponse, staged, finalize, finalization, post, postResponse, verified]);
+export type DockEvent = z.infer<typeof dockEventSchema>;
+
+export interface DockCheckpoint {
+  stage: z.infer<typeof stage>;
+  stageResponse?: z.infer<typeof stageResponse>;
+  staged?: z.infer<typeof staged>;
+  finalizing?: z.infer<typeof finalize>;
+  finalization?: z.infer<typeof finalization>;
+  post?: z.infer<typeof post>;
+  postResponse?: z.infer<typeof postResponse>;
+  verified?: z.infer<typeof verified>;
+}
+
+export function finalizedBookId(finalization: DockCheckpoint['finalization']) {
+  const { httpStatus, result, dockId, existingTarget } = finalization ?? {};
+  const entry = result?.results[0];
+  if (httpStatus !== undefined && httpStatus >= 200 && httpStatus < 300 && httpStatus !== 202 &&
+      result?.total === 1 && result.succeeded === 1 && result.failed === 0 && result.results.length === 1 &&
+      entry?.fileId === Number(dockId) && entry.success && entry.bookId != null &&
+      !entry.isDuplicate && entry.existingBookId == null && !existingTarget) return String(entry.bookId);
+  return undefined;
+}
+
+export function applyDockEvent(checkpoints: Map<string, DockCheckpoint>, next: DockEvent) {
+  const prior = checkpoints.get(next.dockId);
+  if (next.type === 'dock-stage-requested' && !prior &&
+      next.before.source.kind === 'dock' && next.before.source.id === next.dockId) {
+    checkpoints.set(next.dockId, { stage: next });
+    return;
+  }
+  if (!prior || prior.verified) throw new Error('Invalid Dock checkpoint sequence in journal');
+  const bookId = finalizedBookId(prior.finalization);
+  if (next.type === 'dock-stage-response' && !prior.stageResponse && !prior.staged) prior.stageResponse = next;
+  else if (next.type === 'dock-staged' && !prior.staged) prior.staged = next;
+  else if (next.type === 'dock-finalize-requested' && prior.staged && !prior.finalizing) prior.finalizing = next;
+  else if (next.type === 'dock-finalize-response' && prior.finalizing && !prior.finalization) prior.finalization = next;
+  else if (next.type === 'dock-post-requested' && bookId && Object.keys(next.patch).length &&
+      next.before.source.kind === 'book' && next.before.source.id === bookId &&
+      next.before.libraryId === prior.stage.target.libraryId &&
+      (next.lockedFields === undefined || canonicalJson(next.lockedFields) === canonicalJson(next.before.lockedFields)) &&
+      (!prior.post || (isExplicitWriteRejection(prior.postResponse?.httpStatus) &&
+        next.before.source.fingerprint === prior.post.before.source.fingerprint &&
+        canonicalJson(next.patch) === canonicalJson(prior.post.patch) &&
+        canonicalJson(next.lockedFields) === canonicalJson(prior.post.lockedFields)))) {
+    prior.post = next;
+    prior.postResponse = undefined;
+  }
+  else if (next.type === 'dock-post-response' && prior.post && !prior.postResponse) prior.postResponse = next;
+  else if (next.type === 'dock-verified' && bookId && next.book.source.kind === 'book' &&
+      next.book.source.id === bookId && next.book.libraryId === prior.stage.target.libraryId) prior.verified = next;
+  else throw new Error('Invalid Dock checkpoint sequence in journal');
+}
+
+export function assertDockJournalSources(
+  plan: Plan,
+  checkpoints: ReadonlyMap<string, DockCheckpoint>,
+  snapshot: z.infer<typeof snapshotSchema>,
+) {
+  const approved = new Map(plan.items
+    .filter((item): item is Extract<Change, { decision: 'import' }> => item.decision === 'import' && !needsReview(item))
+    .map((item) => [item.source.id, item]));
+  const records = new Map(snapshot.records.filter(({ source }) => source.kind === 'dock')
+    .map((record) => [record.source.id, record]));
+  for (const [dockId, { stage }] of checkpoints) {
+    const item = approved.get(dockId);
+    const target = snapshot.libraryMappings.find((mapping) => mapping.key === item?.destination);
+    if (!item || target?.library?.id !== stage.target.libraryId || target?.folderId !== stage.target.folderId) {
+      throw new Error('Journal contains a Dock write outside the approved plan');
+    }
+    // The list-only duplicate hint can be absent on detail reads.
+    const baseline = records.get(dockId);
+    const { source, ...before } = stage.before;
+    if (baseline?.source.fingerprint !== source.fingerprint ||
+        recordFingerprint({ kind: source.kind, id: source.id }, before) !== source.fingerprint) {
+      throw new Error('Dock write intent does not match the saved snapshot');
+    }
+  }
+}

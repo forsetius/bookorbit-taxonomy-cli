@@ -26,8 +26,9 @@ Raport `doctor` określa udane próby jako `verified`. Operacja odczytu szczegó
 | Operacja upstream v3.13.0 | Istotne zachowanie do sprawdzenia na instalacji |
 |---|---|
 | `PATCH /api/v1/book-dock/files/:id` | Przesłanie `selectedMetadata` zastępuje warstwę wybraną. Adapter zapisu musi zachować wcześniej wybrane pola i sprawdzić politykę ustawień Docka przed operacją. |
-| `POST /api/v1/book-dock/finalize/preview` | Kod rozpoznaje duplikaty i konflikt docelowej nazwy. Dry-run CLI opiera się na odczytach i nie uruchamia tej trasy. |
-| `POST /api/v1/book-dock/finalize` | Kod v3.13.0 zwraca wynik całej operacji z osobnymi wpisami dla ID Docka, flagą sukcesu i opcjonalnym `bookId` lub `existingBookId`. Dokładny tryb odpowiedzi na docelowej wersji i przebieg po zerwaniu połączenia wymagają pilota. |
+| `POST /api/v1/book-dock/finalize/preview` | Podgląd bez zapisu, używany w dry-run oraz bezpośrednio przed finalizacją. CLI wymaga wyniku `ready` dla wskazanego ID i osobnego rekordu bez sugestii scalenia. |
+| `GET /api/v1/admin/book-request-automation` | `importFormats: all` jest wymagane przy imporcie kilku formatów treści w jednej pozycji Docka. |
+| `POST /api/v1/book-dock/finalize` | Kod v3.13.0 zwraca wynik synchronicznie. CLI wymaga terminalnego sukcesu i nowego `bookId` dla pojedynczej wskazanej pozycji. Po utracie odpowiedzi lub przy samym HTTP 202 dziennik pozostawia import do uzgodnienia z serwerem. |
 | `PATCH /api/v1/books/:id/metadata` | `genres`, `tags`, seria oraz `customMetadata` z wartościami opartymi na `fieldId`. Szczególnie istotne jest odtworzenie semantyki `null`, pominięcia i pustych list oraz wpływu ustawień zapisu do pliku. |
 | `PATCH /api/v1/books/:id/metadata-and-locks` | Atomowy zapis ręcznej edycji metadanych i docelowych blokad. CLI używa go, gdy zatwierdzony plan zmienia zablokowane pole, i przekazuje bieżący zestaw blokad. |
 | `POST /api/v1/books/move/preview`, `POST /api/v1/books/move` | Przenoszenie istniejącego rekordu jest rozszerzeniem po pilocie. |
@@ -36,4 +37,4 @@ Raport `doctor` określa udane próby jako `verified`. Operacja odczytu szczegó
 
 Próba zapisu i przywrócenia podtytułu na docelowej instancji potwierdziła `PATCH /api/v1/books/:id/metadata`. Ten endpoint zwraca `409` przed zapisem, gdy zmieniane pole jest zablokowane. Normalizacja tagów trzech książek potwierdziła zapis przez `metadata-and-locks` z zachowaniem blokad. Przed zapisem CLI potwierdza wyłączenie automatycznego zapisu metadanych do plików i ich przemianowania. Po zapisie porównuje metadane, blokady i listę plików z ponownym odczytem. Źródło upstream potwierdza punktowy zapis pól niestandardowych i usunięcie konkretnej wartości przez `null`. Wznawianie korzysta z dziennika, ponieważ operacje zapisu nie przyjmują klucza idempotencji. [Obsługa zapisu metadanych](https://github.com/bookorbit/bookorbit/blob/v3.13.0/server/src/modules/book/book.service.ts) · [Zapis wartości pól niestandardowych](https://github.com/bookorbit/bookorbit/blob/v3.13.0/server/src/modules/custom-metadata/custom-metadata.service.ts)
 
-Finalizacja Docka, w tym kompletność fizycznych plików i POBI, wymaga odrębnego pilota.
+Pilot na żywej instancji potwierdził finalizację oraz obecność wszystkich czterech plików z oczekiwanymi rolami, formatami i rozmiarami w API. Porównanie sum kontrolnych źródła i plików docelowych wymaga osobnego sprawdzenia. POBI jest blokowane w preflight.

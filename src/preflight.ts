@@ -4,6 +4,7 @@ import type { CustomField } from './bookorbit.ts';
 import { mapLibraries } from './discovery.ts';
 import type { LibraryMapping } from './discovery.ts';
 import { asCandidate, DuplicateIndex } from './duplicates.ts';
+import { checkImportPreview, inspectImportTarget } from './import-policy.ts';
 import {
   diffChange, isChange, needsReview, proposedMetadata, referenceKey, sourcesInSnapshot, taxonomicCustomFields,
 } from './plan.ts';
@@ -31,6 +32,9 @@ interface ItemResult {
   unavailableFields?: string[];
   lockedFields?: string[];
   warnings?: string[];
+  importChecks?: Omit<Awaited<ReturnType<typeof inspectImportTarget>>, 'issues'> & {
+    preview?: Awaited<ReturnType<typeof checkImportPreview>>['status'];
+  };
 }
 
 function describe(item: PlanItem) {
@@ -205,6 +209,24 @@ export async function dryRun(bookOrbit: BookOrbit, plan: Plan, value: unknown, l
       ? duplicates.matches({ ...asCandidate(source), metadata: proposed })
       : [];
     if (duplicateMatches.length) issues.push({ field: 'source', message: 'Potential duplicate requires manual review' });
+    let importChecks: ItemResult['importChecks'];
+    if (item.decision === 'import' && !issues.length && mapping.library && mapping.folderId) {
+      try {
+        const { issues: configurationIssues, ...configuration } = await inspectImportTarget(bookOrbit, source, mapping.library);
+        importChecks = configuration;
+        issues.push(...configurationIssues);
+        if (!issues.length) {
+          const preview = await checkImportPreview(bookOrbit, item.source.id, {
+            libraryId: mapping.library.id, folderId: mapping.folderId,
+          });
+          importChecks.preview = preview.status;
+          if (preview.issue) issues.push(preview.issue);
+        }
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        issues.push({ field: 'destination', message: error.message });
+      }
+    }
     const changes = diffChange(item, source);
     results.push({
       ...base,
@@ -214,6 +236,7 @@ export async function dryRun(bookOrbit: BookOrbit, plan: Plan, value: unknown, l
       fileEvidence: source.fileEvidence,
       changes,
       issues,
+      importChecks,
       duplicateMatches,
       unavailableFields: [
         ...(['genres', 'tags'] as const).filter((field) => source.metadata[field] === undefined),

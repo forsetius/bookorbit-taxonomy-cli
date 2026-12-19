@@ -237,6 +237,10 @@ export class BookOrbit {
     return this.client.read('/api/v1/book-dock/settings', dockSettingsSchema);
   }
 
+  importFormats() {
+    return this.client.read('/api/v1/admin/book-request-automation', z.object({ importFormats: z.string() }));
+  }
+
   libraryDocks() {
     return this.client.read('/api/v1/book-dock/docks/admin', z.object({
       libraries: z.array(z.object({
@@ -281,6 +285,21 @@ export class BookOrbit {
       }));
     if (record.source.id !== safeId) throw new ApiError('schema', `read ${kind} record #${safeId}`);
     return record;
+  }
+
+  async readDockSource(recordId: string) {
+    const safeId = recordIdSchema.parse(recordId);
+    const rawMetadata = z.record(z.string(), z.unknown()).nullable();
+    const raw = await this.client.read(`/api/v1/book-dock/files/${safeId}`, dockItemSchema.extend({
+      embeddedMetadata: rawMetadata,
+      fetchedMetadata: rawMetadata,
+      selectedMetadata: rawMetadata,
+    }));
+    const record = dockRecord(dockItemSchema.parse(raw));
+    if (record.source.id !== safeId) throw new ApiError('schema', `read dock record #${safeId}`);
+    return {
+      record, selectedMetadata: raw.selectedMetadata, embeddedMetadata: raw.embeddedMetadata, fetchedMetadata: raw.fetchedMetadata,
+    };
   }
 
   async *dockRecords(): AsyncGenerator<CatalogRecord> {

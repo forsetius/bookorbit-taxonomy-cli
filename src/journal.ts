@@ -5,6 +5,8 @@ import type { FileHandle } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
+import { applyDockEvent, dockEventSchema } from './import-checkpoints.ts';
+import type { DockCheckpoint } from './import-checkpoints.ts';
 import { bookPatchSchema } from './normalization.ts';
 import { canonicalJson, fingerprintSchema, recordIdSchema, recordSchema } from './records.ts';
 
@@ -38,7 +40,8 @@ const observationSchema = eventBase.extend({
   issues: z.array(z.strictObject({ field: z.string(), message: z.string() })),
 });
 
-const eventSchema = z.discriminatedUnion('type', [intentSchema, responseSchema, observationSchema]);
+const metadataEventSchema = z.discriminatedUnion('type', [intentSchema, responseSchema, observationSchema]);
+const eventSchema = z.union([metadataEventSchema, dockEventSchema]);
 
 export type JournalRun = z.infer<typeof headerSchema>;
 type JournalEvent = z.infer<typeof eventSchema>;
@@ -53,7 +56,11 @@ function errorCode(error: unknown) {
   return error instanceof Error && 'code' in error ? error.code : undefined;
 }
 
-function applyEvent(checkpoints: Map<string, WriteCheckpoint>, event: JournalEvent) {
+function applyEvent(checkpoints: Map<string, WriteCheckpoint>, dockCheckpoints: Map<string, DockCheckpoint>, event: JournalEvent) {
+  if ('dockId' in event) {
+    applyDockEvent(dockCheckpoints, event);
+    return;
+  }
   const prior = checkpoints.get(event.bookId);
   if (event.type === 'metadata-requested') {
     if (event.before.source.kind !== 'book' || event.before.source.id !== event.bookId ||
@@ -87,8 +94,9 @@ function parseJournal(contents: Buffer) {
   const header = lines.shift();
   const run = header === undefined ? undefined : readJournalLine(header, headerSchema);
   const checkpoints = new Map<string, WriteCheckpoint>();
-  for (const line of lines) applyEvent(checkpoints, readJournalLine(line, eventSchema));
-  return { run, checkpoints, lastCompleteByte, incompleteTail: lastCompleteByte !== contents.length };
+  const dockCheckpoints = new Map<string, DockCheckpoint>();
+  for (const line of lines) applyEvent(checkpoints, dockCheckpoints, readJournalLine(line, eventSchema));
+  return { run, checkpoints, dockCheckpoints, lastCompleteByte, incompleteTail: lastCompleteByte !== contents.length };
 }
 
 const journalSuffix = '.journal.jsonl';
@@ -172,6 +180,7 @@ export async function readExecutionJournal(path: string) {
       planPath: journal.slice(0, -journalSuffix.length),
       run: parsed.run,
       checkpoints: parsed.checkpoints as ReadonlyMap<string, WriteCheckpoint>,
+      dockCheckpoints: parsed.dockCheckpoints as ReadonlyMap<string, DockCheckpoint>,
       incompleteTail: parsed.incompleteTail,
     };
   } finally {
@@ -186,6 +195,7 @@ export async function withJournal<Result>(
   operation: (journal: {
     path: string;
     checkpoints: ReadonlyMap<string, WriteCheckpoint>;
+    dockCheckpoints: ReadonlyMap<string, DockCheckpoint>;
     record: (event: JournalEvent) => Promise<void>;
   }) => Promise<Result>,
 ) {
@@ -201,7 +211,7 @@ export async function withJournal<Result>(
     });
     try {
       if (!(await file.stat()).isFile()) throw new Error('The execution journal must be a regular file');
-      const { run: previousRun, checkpoints, lastCompleteByte, incompleteTail } = parseJournal(await file.readFile());
+      const { run: previousRun, checkpoints, dockCheckpoints, lastCompleteByte, incompleteTail } = parseJournal(await file.readFile());
       if (previousRun !== undefined && canonicalJson(previousRun) !== canonicalJson(run)) {
         throw new Error('Journal does not match the plan, snapshot or BookOrbit instance');
       }
@@ -220,9 +230,9 @@ export async function withJournal<Result>(
         }
       }
       return await operation({
-        path: canonicalPath, checkpoints,
+        path: canonicalPath, checkpoints, dockCheckpoints,
         record: async (event) => {
-          applyEvent(checkpoints, event);
+          applyEvent(checkpoints, dockCheckpoints, event);
           await append(file, event);
         },
       });

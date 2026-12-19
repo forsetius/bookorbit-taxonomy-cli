@@ -168,3 +168,16 @@ export function diffChange(item: Change, record: CatalogRecord) {
   }
   return changes;
 }
+
+export function compareChange(item: Change, baseline: CatalogRecord, current: CatalogRecord | undefined) {
+  const customValues = current?.customMetadata === undefined ? undefined : taxonomicCustomFields(current);
+  return diffChange(item, baseline).map(({ field, before, after }) => {
+    const actual = field.startsWith('customFields.')
+      ? customValues && (customValues[field.slice('customFields.'.length)] ?? null)
+      : current?.metadata[field as keyof Metadata];
+    const matches = (field === 'tags' || field === 'genres') && Array.isArray(actual) && Array.isArray(after)
+      ? canonicalJson(actual.slice().sort()) === canonicalJson(after.slice().sort())
+      : canonicalJson(actual) === canonicalJson(after);
+    return { field, before, expected: after, actual, matches: current !== undefined && matches };
+  });
+}

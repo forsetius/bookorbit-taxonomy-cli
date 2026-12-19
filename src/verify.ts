@@ -1,11 +1,13 @@
 import { ApiError } from './api-client.ts';
 import type { BookOrbit } from './bookorbit.ts';
+import { verifyImport } from './import.ts';
+import { assertDockJournalSources } from './import-checkpoints.ts';
 import type { WriteCheckpoint, readExecutionJournal } from './journal.ts';
 import { sameBookFiles, verifyNormalization } from './normalization.ts';
-import { diffChange, needsReview, sourcesInSnapshot, taxonomicCustomFields } from './plan.ts';
+import { compareChange, needsReview, sourcesInSnapshot } from './plan.ts';
 import type { Normalization, Plan, PlanIssue } from './plan.ts';
-import { canonicalJson, fingerprint, recordFingerprint, snapshotSchema } from './records.ts';
-import type { CatalogRecord, Metadata } from './records.ts';
+import { fingerprint, recordFingerprint, snapshotSchema } from './records.ts';
+import type { CatalogRecord } from './records.ts';
 import { taxonomyVersion } from './taxonomy-v1.1.ts';
 
 type ReadOnlyBookOrbit = Pick<BookOrbit, 'get'> & {
@@ -66,19 +68,6 @@ export function assertJournalSources(plan: Plan, checkpoints: ReadonlyMap<string
   }
 }
 
-function compareFields(item: Normalization, baseline: CatalogRecord, current: CatalogRecord | undefined) {
-  const customValues = current?.customMetadata === undefined ? undefined : taxonomicCustomFields(current);
-  return diffChange(item, baseline).map(({ field, before, after }) => {
-    const actual = field.startsWith('customFields.')
-      ? customValues && (customValues[field.slice('customFields.'.length)] ?? null)
-      : current?.metadata[field as keyof Metadata];
-    const matches = (field === 'tags' || field === 'genres') && Array.isArray(actual) && Array.isArray(after)
-      ? canonicalJson(actual.slice().sort()) === canonicalJson(after.slice().sort())
-      : canonicalJson(actual) === canonicalJson(after);
-    return { field, before, expected: after, actual, matches: current !== undefined && matches };
-  });
-}
-
 interface VerifiedItem {
   source: Plan['items'][number]['source'];
   decision: Plan['items'][number]['decision'];
@@ -86,13 +75,14 @@ interface VerifiedItem {
   destination?: Normalization['destination'];
   title?: string | null;
   issues?: PlanIssue[];
-  changes?: ReturnType<typeof compareFields>;
+  changes?: ReturnType<typeof compareChange>;
   filesUnchanged?: boolean;
   expectedFiles?: CatalogRecord['files'];
   observedFiles?: CatalogRecord['files'];
   observedFingerprint?: string;
   journalStatus?: NonNullable<WriteCheckpoint['observation']>['status'];
   httpStatus?: number;
+  bookId?: string;
 }
 
 async function verifyBook(
@@ -103,7 +93,7 @@ async function verifyBook(
 ): Promise<VerifiedItem> {
   const observation = await observeBook(bookOrbit, item.source.id);
   const book = observation.book;
-  const changes = compareFields(item, baseline, book);
+  const changes = compareChange(item, baseline, book);
   const details = {
     source: item.source, decision: item.decision, title: book?.metadata.title ?? baseline.metadata.title,
     destination: item.destination, changes, expectedFiles: baseline.files, observedFiles: book?.files,
@@ -148,6 +138,7 @@ export async function verifyRun(
   }
   if (sourcesInSnapshot(plan, snapshot, instanceId).length) throw new Error('Plan sources do not match the run snapshot');
   assertJournalSources(plan, journal.checkpoints);
+  assertDockJournalSources(plan, journal.dockCheckpoints, snapshot);
 
   const items: VerifiedItem[] = [];
   const records = new Map(snapshot.records.filter(({ source }) => source.kind === 'book').map((record) => [record.source.id, record]));
@@ -155,13 +146,12 @@ export async function verifyRun(
     const base = { source: item.source, decision: item.decision };
     if (item.decision === 'skip') { items.push({ ...base, status: 'skipped' }); continue; }
     if (needsReview(item)) { items.push({ ...base, status: 'review-required' }); continue; }
-    if (item.decision !== 'normalize') {
-      items.push({
-        ...base, status: 'uncertain',
-        issues: [{ field: 'decision', message: 'Verification supports only normalization of existing books' }],
-      });
+    if (item.decision === 'import') {
+      const observed = await verifyImport(bookOrbit, item, journal.dockCheckpoints.get(item.source.id));
+      items.push({ ...base, destination: item.destination, ...observed });
       continue;
     }
+    if (item.decision !== 'normalize') continue;
     const baseline = records.get(item.source.id);
     if (!baseline) throw new Error('The run snapshot is missing a source book');
     items.push(await verifyBook(bookOrbit, item, baseline, journal.checkpoints.get(item.source.id)));

@@ -31,7 +31,8 @@ Usage:
 
 Configuration: BOOKORBIT_BASE_URL and BOOKORBIT_API_KEY from the environment or .env.
 JSON goes to stdout unless --output FILE is used. Status summaries go to stderr.
-Dry-run is the default. Execution updates metadata for existing books and keeps a journal beside the plan.
+Dry-run is the default. Execution imports selected Dock items or updates existing book metadata.
+Execution keeps a journal beside the plan. Resume rechecks completed steps before any further write.
 `;
 
 const options = {
