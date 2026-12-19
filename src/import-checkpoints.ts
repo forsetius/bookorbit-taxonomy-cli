@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { dockFinalizeResultSchema, isExplicitWriteRejection } from './api-client.ts';
-import { bookPatchSchema } from './normalization.ts';
-import { needsReview } from './plan.ts';
+import { bookPatchSchema, sameMetadataLocks, validMetadataWrite } from './normalization.ts';
+import { needsReview, plannedMetadataLocks } from './plan.ts';
 import type { Change, Plan } from './plan.ts';
 import { canonicalJson, fingerprintSchema, recordFingerprint, recordIdSchema, recordSchema, snapshotSchema } from './records.ts';
 
@@ -113,10 +113,9 @@ export function applyDockEvent(checkpoints: Map<string, DockCheckpoint>, next: D
     }
     prior.recovered = next;
   }
-  else if (next.type === 'dock-post-requested' && bookId && Object.keys(next.patch).length &&
+  else if (next.type === 'dock-post-requested' && bookId && validMetadataWrite(next.before, next.patch, next.lockedFields) &&
       next.before.source.kind === 'book' && next.before.source.id === bookId &&
       next.before.libraryId === prior.stage.target.libraryId &&
-      (next.lockedFields === undefined || canonicalJson(next.lockedFields) === canonicalJson(next.before.lockedFields)) &&
       (!prior.post || (isExplicitWriteRejection(prior.postResponse?.httpStatus) &&
         next.before.source.fingerprint === prior.post.before.source.fingerprint &&
         canonicalJson(next.patch) === canonicalJson(prior.post.patch) &&
@@ -140,12 +139,15 @@ export function assertDockJournalSources(
     .map((item) => [item.source.id, item]));
   const records = new Map(snapshot.records.filter(({ source }) => source.kind === 'dock')
     .map((record) => [record.source.id, record]));
-  for (const [dockId, { stage }] of checkpoints) {
+  for (const [dockId, { stage, post: postIntent }] of checkpoints) {
     const item = approved.get(dockId);
     const target = snapshot.libraryMappings.find((mapping) => mapping.key === item?.destination);
     if (stage.joinTarget || !item || target?.library?.id !== stage.target.libraryId || target?.folderId !== stage.target.folderId) {
       throw new Error('Journal contains a Dock write outside the approved plan');
     }
+    if (postIntent && !sameMetadataLocks(
+      postIntent.lockedFields ?? postIntent.before.lockedFields, plannedMetadataLocks(item, postIntent.before),
+    )) throw new Error('Journal contains Dock metadata locks outside the approved plan');
     // The list-only duplicate hint can be absent on detail reads.
     const baseline = records.get(dockId);
     const { source, ...before } = stage.before;

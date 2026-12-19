@@ -140,6 +140,7 @@ Skopiuj `snapshotId` i cały obiekt `source` z eksportu. Każde źródło może 
 - `genres` i `tags` są pełnymi zestawami docelowymi. Pusta tablica oznacza wyczyszczenie listy.
 - Pominięty klucz w `customFields` lub `metadataPatch` oznacza zachowanie wartości. `null` jawnie czyści pole, które dopuszcza taką operację.
 - `customFields: {}` pozostawia wszystkie wartości pól niestandardowych. Wpisy identyfikowane są po kluczach taksonomii. Dry-run weryfikuje ich bieżące definicje i ID.
+- Opcjonalne `"locks": { "genres": true, "tags": false }` na pozycji planu blokuje gatunki i odblokowuje tagi. Wystarczy podać pola, których blokady mają się zmienić. Przy imporcie CLI zapisuje je na utworzonej książce, a `verify --run` potwierdza ich stan.
 - Niejasne przypadki semantyczne, w tym tożsamość dwóch wydań, treść tomu oraz rzeczywisty numer czasopisma, rozstrzyga osoba przygotowująca plan. Alias taga jest wskazówką w błędzie walidacji i wymaga poprawienia w planie.
 - Schemat JSON opisuje strukturę. Reguły klasyfikacji, zależności między polami i kontrola aktualności działają w walidatorze.
 

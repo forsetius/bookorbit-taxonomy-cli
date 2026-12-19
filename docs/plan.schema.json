@@ -281,6 +281,18 @@
                 },
                 "additionalProperties": false
               },
+              "locks": {
+                "type": "object",
+                "properties": {
+                  "genres": {
+                    "type": "boolean"
+                  },
+                  "tags": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              },
               "decision": {
                 "type": "string",
                 "const": "import"
@@ -554,6 +566,18 @@
                         "type": "null"
                       }
                     ]
+                  }
+                },
+                "additionalProperties": false
+              },
+              "locks": {
+                "type": "object",
+                "properties": {
+                  "genres": {
+                    "type": "boolean"
+                  },
+                  "tags": {
+                    "type": "boolean"
                   }
                 },
                 "additionalProperties": false

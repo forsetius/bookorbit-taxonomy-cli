@@ -6,7 +6,7 @@ import type { LibraryMapping } from './discovery.ts';
 import { asCandidate, DuplicateIndex } from './duplicates.ts';
 import { checkImportPreview, inspectImportTarget } from './import-policy.ts';
 import {
-  diffChange, isChange, needsReview, proposedMetadata, referenceKey, sourcesInSnapshot, taxonomicCustomFields,
+  diffChange, isChange, needsReview, proposedMetadata, referenceKey, sourcesInSnapshot, taxonomicCustomFields, taxonomyLockFields,
 } from './plan.ts';
 import type { Change, Plan, PlanIssue, PlanItem } from './plan.ts';
 import { fingerprint, snapshotSchema } from './records.ts';
@@ -199,6 +199,10 @@ export async function dryRun(bookOrbit: BookOrbit, plan: Plan, value: unknown, l
       issues.push({ field: 'source', message: 'Dock source is no longer visible in the queue' });
     }
     checkSource(item.decision === 'import', source, mapping, issues);
+    if (item.decision === 'normalize' && source.lockedFields === undefined &&
+        taxonomyLockFields.some((field) => item.locks?.[field] !== undefined)) {
+      issues.push({ field: 'lockedFields', message: 'Current metadata locks must be visible to edit them' });
+    }
     checkMetadata(item, source, proposed, issues);
     for (const key of Object.keys(item.taxonomy.customFields)) {
       if (!resolveCustomField(fields, mapping.library?.id, key)) {

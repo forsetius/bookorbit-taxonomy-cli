@@ -136,7 +136,8 @@ async function fixture(context: TestContext, pageCounts: { dock: number; book: n
       case 'GET /api/v1/books/72':
         assert(state.secondMatch);
         return Response.json({ ...state.book, id: 72 });
-      case 'PATCH /api/v1/books/71/metadata': {
+      case 'PATCH /api/v1/books/71/metadata':
+      case 'PATCH /api/v1/books/71/metadata-and-locks': {
         const body = JSON.parse(String(init.body));
         state.writes.push(['post', body]);
         const journal = await readExecutionJournal(journalPath);
@@ -144,7 +145,9 @@ async function fixture(context: TestContext, pageCounts: { dock: number; book: n
         assert(checkpoint?.finalization?.result?.results[0]?.bookId === bookId || checkpoint?.recovered?.bookId === String(bookId));
         assert(checkpoint?.post);
         if (state.rejectPost) return new Response(null, { status: 403 });
-        state.book.customMetadata.push({ fieldId: 17, key: 'discipline', type: 'text', value: body.customMetadata[0].value });
+        const patch = body.metadata ?? body;
+        if (body.lockedFields !== undefined) state.book.lockedFields = body.lockedFields;
+        state.book.customMetadata.push({ fieldId: 17, key: 'discipline', type: 'text', value: patch.customMetadata[0].value });
         if (state.losePost) throw new TypeError('Book patch response lost after saving');
         return Response.json(state.book);
       }
@@ -168,7 +171,7 @@ async function fixture(context: TestContext, pageCounts: { dock: number; book: n
   assert(plan);
   const execute = (resume = false, signal?: AbortSignal) => executePlan(bookOrbit, plan, sourceSnapshot, { journalPath, resume, signal });
   const verify = async () => verifyRun(bookOrbit, await readExecutionJournal(journalPath), plan, sourceSnapshot);
-  return { state, execute, verify, journalPath, dryRun: () => dryRun(bookOrbit, plan, sourceSnapshot) };
+  return { state, execute, verify, journalPath, plan, dryRun: () => dryRun(bookOrbit, plan, sourceSnapshot) };
 }
 
 test('import dry-run checks BookOrbit preview and execute preserves the unit and writes the custom field', async (context) => {
@@ -198,6 +201,19 @@ test('import dry-run checks BookOrbit preview and execute preserves the unit and
   assert.equal(resumed.summary.verified, 1);
   state.book.tags = [];
   assert.equal((await verify()).summary.conflict, 1);
+});
+
+test('an import applies optional taxonomy locks in the post-import write', async (context) => {
+  const { plan, state, dryRun, execute, verify } = await fixture(context);
+  const [item] = plan.items;
+  assert(item?.decision === 'import');
+  item.locks = { tags: true };
+  assert((await dryRun()).items[0]?.changes?.some(({ field, after }) => field === 'locks.tags' && after === true));
+  assert.equal((await execute()).summary.verified, 1);
+  assert.deepEqual(state.writes.at(-1), ['post', {
+    metadata: { customMetadata: [{ fieldId: 17, value: 'History' }] }, lockedFields: ['tags'],
+  }]);
+  assert.equal((await verify()).summary.verified, 1);
 });
 
 test('resume starts with post-import metadata after abort during finalization', async (context) => {

@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { applyDockEvent, dockEventSchema } from './import-checkpoints.ts';
 import type { DockCheckpoint } from './import-checkpoints.ts';
-import { bookPatchSchema } from './normalization.ts';
+import { bookPatchSchema, validMetadataWrite } from './normalization.ts';
 import { canonicalJson, fingerprintSchema, recordIdSchema, recordSchema } from './records.ts';
 
 const headerSchema = z.strictObject({
@@ -64,8 +64,7 @@ function applyEvent(checkpoints: Map<string, WriteCheckpoint>, dockCheckpoints: 
   const prior = checkpoints.get(event.bookId);
   if (event.type === 'metadata-requested') {
     if (event.before.source.kind !== 'book' || event.before.source.id !== event.bookId ||
-        !Object.keys(event.patch).length ||
-        (event.lockedFields !== undefined && canonicalJson(event.lockedFields) !== canonicalJson(event.before.lockedFields)) ||
+        !validMetadataWrite(event.before, event.patch, event.lockedFields) ||
         (prior && !(prior.response?.outcome === 'rejected' && prior.observation?.status === 'failed'))) {
       throw new Error('Invalid metadata write intent in journal');
     }

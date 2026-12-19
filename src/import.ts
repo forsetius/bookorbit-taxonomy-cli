@@ -7,7 +7,7 @@ import type { DockCheckpoint, DockEvent } from './import-checkpoints.ts';
 import { importFilesMatch, plannedImportPath, recoverImport } from './import-recovery.ts';
 import { prepareNormalization, sameBookFiles, verifyNormalization } from './normalization.ts';
 import type { Change, Plan, PlanIssue } from './plan.ts';
-import { compareChange } from './plan.ts';
+import { compareChange, taxonomyLockFields } from './plan.ts';
 import { dryRun, resolveCustomField } from './preflight.ts';
 import { canonicalJson, fingerprint, snapshotSchema } from './records.ts';
 import type { CatalogRecord, Metadata } from './records.ts';
@@ -93,6 +93,12 @@ function metadataIssues(item: ImportItem, book: CatalogRecord) {
       issues.push({ field: `customFields.${key}`, message: 'The current value differs from the approved import plan' });
     }
   }
+  for (const field of taxonomyLockFields) {
+    const expected = item.locks?.[field];
+    if (expected !== undefined && book.lockedFields?.includes(field) !== expected) {
+      issues.push({ field: `locks.${field}`, message: 'The current lock differs from the approved import plan' });
+    }
+  }
   return issues;
 }
 
@@ -141,7 +147,7 @@ async function observeImport(
   if (preservationIssues.length) return { result: { ...result, status: 'conflict' as const, issues: preservationIssues } };
   const issues = metadataIssues(item, book);
   const baseline = checkpoint.post?.before ?? checkpoint.verified?.book;
-  if (baseline) issues.push(...verifyNormalization(baseline, book, checkpoint.post?.patch ?? {}).issues);
+  if (baseline) issues.push(...verifyNormalization(baseline, book, checkpoint.post?.patch ?? {}, checkpoint.post?.lockedFields).issues);
   if (!issues.length) return { book, result: { ...result, status: 'verified' as const } };
   if (!checkpoint.verified && isExplicitWriteRejection(checkpoint.postResponse?.httpStatus) &&
       book.source.fingerprint === checkpoint.post?.before.source.fingerprint) {
@@ -312,7 +318,7 @@ export async function executeImport(
       { ...item, decision: 'normalize', source: { ...before.source, kind: 'book' } },
       before, mapping?.library, stage.target.libraryId, fields,
     );
-    if (prepared.issues.length || !Object.keys(prepared.patch).length) {
+    if (prepared.issues.length || !prepared.hasWrite) {
       return { ...observed.result, status: 'conflict', issues: prepared.issues.length ? prepared.issues : observed.result.issues };
     }
     if (checkpoint.post && (canonicalJson(checkpoint.post.patch) !== canonicalJson(prepared.patch) ||

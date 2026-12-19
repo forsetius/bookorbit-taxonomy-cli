@@ -185,7 +185,7 @@ export async function executePlan(bookOrbit: BookOrbit, plan: Plan, value: unkno
         results.push({ ...normalized, status: 'conflict', issues: prepared.issues });
         continue;
       }
-      if (!Object.keys(prepared.patch).length) {
+      if (!prepared.hasWrite) {
         results.push({ ...normalized, status: 'unchanged', observedFingerprint: before.source.fingerprint });
         continue;
       }

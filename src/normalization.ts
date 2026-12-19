@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { CustomField, Library } from './bookorbit.ts';
 import { checkMetadata, resolveCustomField } from './preflight.ts';
-import { diffChange, metadataPatchSchema, proposedMetadata } from './plan.ts';
+import { diffChange, metadataPatchSchema, plannedMetadataLocks, proposedMetadata, taxonomyLockFields } from './plan.ts';
 import type { Normalization, PlanIssue } from './plan.ts';
 import { canonicalJson, fingerprint } from './records.ts';
 import type { CatalogRecord, Metadata } from './records.ts';
@@ -13,6 +13,18 @@ export const bookPatchSchema = metadataPatchSchema.extend({
 });
 
 export type BookPatch = z.infer<typeof bookPatchSchema>;
+
+export function sameMetadataLocks(first?: string[], second?: string[]) {
+  return canonicalJson(first?.slice().sort()) === canonicalJson(second?.slice().sort());
+}
+
+export function validMetadataWrite(before: CatalogRecord, patch: BookPatch, lockedFields?: string[]) {
+  if (lockedFields === undefined) return Object.keys(patch).length > 0;
+  if (!before.lockedFields || new Set(lockedFields).size !== lockedFields.length) return false;
+  const nonTaxonomyLocks = (fields: string[]) => fields.filter((field) => !taxonomyLockFields.some((key) => key === field));
+  return sameMetadataLocks(nonTaxonomyLocks(before.lockedFields), nonTaxonomyLocks(lockedFields)) &&
+    (Object.keys(patch).length > 0 || !sameMetadataLocks(before.lockedFields, lockedFields));
+}
 
 function changesSeries(patch: BookPatch) {
   return patch.seriesName !== undefined || patch.seriesIndex !== undefined;
@@ -45,7 +57,8 @@ export function prepareNormalization(
 
   const changed = diffChange(item, source);
   const patch = bookPatchSchema.parse(Object.fromEntries(
-    changed.filter((change) => !change.field.startsWith('customFields.')).map((change) => [change.field, change.after]),
+    changed.filter((change) => !change.field.startsWith('customFields.') && !change.field.startsWith('locks.'))
+      .map((change) => [change.field, change.after]),
   ));
   const customMetadata: NonNullable<BookPatch['customMetadata']> = [];
   for (const [key, value] of Object.entries(item.taxonomy.customFields)) {
@@ -63,7 +76,9 @@ export function prepareNormalization(
   }
   if (customMetadata.length) patch.customMetadata = customMetadata;
 
-  if (Object.keys(patch).length) {
+  const targetLocks = plannedMetadataLocks(item, source);
+  const locksChanged = !sameMetadataLocks(source.lockedFields, targetLocks);
+  if (Object.keys(patch).length || locksChanged) {
     if (library?.accessLevel === 'viewer') {
       issues.push({ field: 'destination', message: 'This API key has viewer access to the destination library' });
     }
@@ -101,11 +116,12 @@ export function prepareNormalization(
   // accepts an intentional edit together with the complete final set of locks.
   const lockTargets = Object.keys(patch).filter((field) => field !== 'customMetadata')
     .map((field) => field === 'publishedDate' ? 'publishedYear' : field);
-  if (lockTargets.length && source.lockedFields === undefined) {
+  if ((lockTargets.length || taxonomyLockFields.some((field) => item.locks?.[field] !== undefined)) &&
+      source.lockedFields === undefined) {
     issues.push({ field: 'lockedFields', message: 'Current metadata locks must be visible to edit these fields' });
   }
-  const lockedFields = source.lockedFields?.some((field) => lockTargets.includes(field)) ? source.lockedFields : undefined;
-  return { patch, issues, changed, lockedFields };
+  const lockedFields = locksChanged || source.lockedFields?.some((field) => lockTargets.includes(field)) ? targetLocks : undefined;
+  return { patch, issues, changed, lockedFields, hasWrite: Object.keys(patch).length > 0 || locksChanged };
 }
 
 function fileSignature(record: CatalogRecord) {
@@ -131,7 +147,9 @@ function valuesByFieldId(record: CatalogRecord) {
   return new Map((record.customMetadata ?? []).map(({ fieldId, value }) => [fieldId, value]));
 }
 
-export function verifyNormalization(before: CatalogRecord, observed: CatalogRecord, patch: BookPatch) {
+export function verifyNormalization(
+  before: CatalogRecord, observed: CatalogRecord, patch: BookPatch, expectedLocks = before.lockedFields,
+) {
   const issues: PlanIssue[] = [];
   if (before.source.id !== observed.source.id || before.libraryId !== observed.libraryId) {
     issues.push({ field: 'destination', message: 'The observed record or library did not match the write intent' });
@@ -168,8 +186,8 @@ export function verifyNormalization(before: CatalogRecord, observed: CatalogReco
       issues.push({ field: `customMetadata.${id}`, message: 'The observed custom value differs from the intended or preserved value' });
     }
   }
-  if (canonicalJson(before.lockedFields?.slice().sort()) !== canonicalJson(observed.lockedFields?.slice().sort())) {
-    issues.push({ field: 'lockedFields', message: 'Metadata locks changed' });
+  if (!sameMetadataLocks(expectedLocks, observed.lockedFields)) {
+    issues.push({ field: 'lockedFields', message: 'Metadata locks differ from the intended or preserved locks' });
   }
   if (!changesSeries(patch) && !changesPublicationDate(patch) && canonicalJson(before.issue) !== canonicalJson(observed.issue)) {
     issues.push({ field: 'issue', message: 'Issue metadata changed' });

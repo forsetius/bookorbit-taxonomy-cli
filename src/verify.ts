@@ -3,8 +3,8 @@ import type { BookOrbit } from './bookorbit.ts';
 import { verifyImport } from './import.ts';
 import { assertDockJournalSources } from './import-checkpoints.ts';
 import type { WriteCheckpoint, readExecutionJournal } from './journal.ts';
-import { sameBookFiles, verifyNormalization } from './normalization.ts';
-import { compareChange, needsReview, sourcesInSnapshot } from './plan.ts';
+import { sameBookFiles, sameMetadataLocks, verifyNormalization } from './normalization.ts';
+import { compareChange, needsReview, plannedMetadataLocks, sourcesInSnapshot } from './plan.ts';
 import type { Normalization, Plan, PlanIssue } from './plan.ts';
 import { fingerprint, recordFingerprint, snapshotSchema } from './records.ts';
 import type { CatalogRecord } from './records.ts';
@@ -39,7 +39,7 @@ export function inspectWrite(checkpoint: WriteCheckpoint, observation: Awaited<R
     status: 'uncertain' as const,
     issues: [{ field: 'source', message: observation.error.message }],
   };
-  const verification = verifyNormalization(intent.before, book, intent.patch);
+  const verification = verifyNormalization(intent.before, book, intent.patch, intent.lockedFields);
   if (!verification.issues.length) return {
     ...result, status: 'verified' as const, issues: [], filesUnchanged: verification.filesUnchanged,
   };
@@ -57,12 +57,16 @@ export function inspectWrite(checkpoint: WriteCheckpoint, observation: Awaited<R
 }
 
 export function assertJournalSources(plan: Plan, checkpoints: ReadonlyMap<string, WriteCheckpoint>) {
-  const approvedSources = new Map(plan.items.filter((item) => item.decision === 'normalize' && !needsReview(item))
-    .map((item) => [item.source.id, item.source.fingerprint]));
+  const approvedSources = new Map(plan.items
+    .filter((item): item is Normalization => item.decision === 'normalize' && !needsReview(item))
+    .map((item) => [item.source.id, item]));
   for (const [bookId, checkpoint] of checkpoints) {
-    const { source, ...fields } = checkpoint.intent.before;
-    if (approvedSources.get(bookId) !== source.fingerprint ||
-        recordFingerprint({ kind: source.kind, id: source.id }, fields) !== source.fingerprint) {
+    const item = approvedSources.get(bookId);
+    const { before, lockedFields } = checkpoint.intent;
+    const { source, ...fields } = before;
+    if (!item || item.source.fingerprint !== source.fingerprint ||
+        recordFingerprint({ kind: source.kind, id: source.id }, fields) !== source.fingerprint ||
+        !sameMetadataLocks(lockedFields ?? before.lockedFields, plannedMetadataLocks(item, before))) {
       throw new Error('Journal contains a write intent outside the approved plan');
     }
   }

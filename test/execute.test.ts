@@ -71,7 +71,6 @@ async function fixture(context: TestContext, ids = [40], lockedFields: string[] 
     const withLocks = match?.[2] === '/metadata-and-locks';
     const patch = (withLocks ? body.metadata : body) as BookPatch;
     if (withLocks) {
-      assert.deepEqual(body.lockedFields, book.lockedFields);
       calls.push({ id, patch, lockedFields: body.lockedFields });
     } else {
       assert.equal(match?.[2], '/metadata');
@@ -86,6 +85,7 @@ async function fixture(context: TestContext, ids = [40], lockedFields: string[] 
     if (outcome === 'lost-before-save') throw new TypeError('Simulated network failure');
     const { customMetadata, authors, ...metadata } = patch;
     Object.assign(book, metadata, { updatedAt: '2026-12-19T11:00:00.000Z' });
+    if (withLocks) book.lockedFields = body.lockedFields;
     if (authors) book.authors = authors.map((name) => ({ name }));
     if (outcome !== 'partial-save') {
       for (const { fieldId, value } of customMetadata ?? []) {
@@ -176,6 +176,25 @@ test('changing locked metadata uses the manual editor endpoint with the original
   const resumed = await executePlan(api, plan, sourceSnapshot, { journalPath, resume: true });
   assert.equal(resumed.summary.verified, 1);
   assert.equal(resumed.requestAttempts, 0);
+});
+
+test('a lock-only plan preserves unrelated locks and verifies both the added and removed lock', async (context) => {
+  const { api, sourceSnapshot, plan, books, calls, journalPath } = await fixture(context, [40], ['subtitle', 'tags']);
+  const [item] = plan.items;
+  assert(item?.decision === 'normalize');
+  const lockingPlan = { ...plan, items: [{
+    ...item, taxonomy: { genres: ['Popular History'], tags: [], customFields: {} },
+    metadataPatch: undefined, locks: { genres: true, tags: false },
+  }] };
+  const result = await executePlan(api, lockingPlan, sourceSnapshot, { journalPath, resume: false });
+  assert.equal(result.summary.verified, 1);
+  assert.deepEqual(calls, [{ id: 40, patch: {}, lockedFields: ['subtitle', 'genres'] }]);
+  assert.deepEqual(books.get(40)?.lockedFields, ['subtitle', 'genres']);
+  const verified = await verifyRun(api, await readExecutionJournal(journalPath), lockingPlan, sourceSnapshot);
+  assert.equal(verified.ok, true);
+  assert.deepEqual(verified.items[0]?.changes?.map(({ field, matches }) => [field, matches]), [
+    ['locks.genres', true], ['locks.tags', true],
+  ]);
 });
 
 test('resume reconciles ambiguous responses and partial updates without resending either write', async (context) => {
