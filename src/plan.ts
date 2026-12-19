@@ -42,6 +42,7 @@ const changeSchema = itemSchema.extend({
   destination: libraryKeySchema,
   taxonomy: taxonomySchema,
   metadataPatch: metadataPatchSchema.optional(),
+  locks: z.strictObject({ genres: z.boolean().optional(), tags: z.boolean().optional() }).optional(),
 });
 
 const planItemSchema = z.discriminatedUnion('decision', [
@@ -152,6 +153,18 @@ export function taxonomicCustomFields(record: CatalogRecord) {
     .filter((entry) => Object.hasOwn(customFieldLibraries, entry.key)).map((entry) => [entry.key, entry.value]));
 }
 
+export const taxonomyLockFields = ['genres', 'tags'] as const;
+
+export function plannedMetadataLocks(item: Change, record: CatalogRecord) {
+  if (!record.lockedFields || !item.locks) return record.lockedFields;
+  const fields = new Set(record.lockedFields);
+  for (const field of taxonomyLockFields) {
+    if (item.locks[field] === true) fields.add(field);
+    if (item.locks[field] === false) fields.delete(field);
+  }
+  return [...fields];
+}
+
 export function diffChange(item: Change, record: CatalogRecord) {
   const changes = [];
   const existingFields = taxonomicCustomFields(record);
@@ -166,5 +179,24 @@ export function diffChange(item: Change, record: CatalogRecord) {
     const before = existingFields[key];
     if ((before ?? null) !== after) changes.push({ field: `customFields.${key}`, before, after });
   }
+  for (const field of taxonomyLockFields) {
+    const after = item.locks?.[field];
+    const before = record.lockedFields?.includes(field);
+    if (after !== undefined && before !== after) changes.push({ field: `locks.${field}`, before, after });
+  }
   return changes;
+}
+
+export function compareChange(item: Change, baseline: CatalogRecord, current: CatalogRecord | undefined) {
+  const customValues = current?.customMetadata === undefined ? undefined : taxonomicCustomFields(current);
+  return diffChange(item, baseline).map(({ field, before, after }) => {
+    let actual;
+    if (field.startsWith('customFields.')) actual = customValues && (customValues[field.slice('customFields.'.length)] ?? null);
+    else if (field.startsWith('locks.')) actual = current?.lockedFields?.includes(field.slice('locks.'.length));
+    else actual = current?.metadata[field as keyof Metadata];
+    const matches = (field === 'tags' || field === 'genres') && Array.isArray(actual) && Array.isArray(after)
+      ? canonicalJson(actual.slice().sort()) === canonicalJson(after.slice().sort())
+      : canonicalJson(actual) === canonicalJson(after);
+    return { field, before, expected: after, actual, matches: current !== undefined && matches };
+  });
 }

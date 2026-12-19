@@ -1,19 +1,24 @@
 #!/usr/bin/env node
 import { readFile, readdir, realpath, stat } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
 import { ApiClient } from './api-client.ts';
+import { attachFormat } from './attach.ts';
 import { BookOrbit } from './bookorbit.ts';
 import { loadConfig } from './config.ts';
 import { discover, mapLibraries } from './discovery.ts';
 import { executePlan } from './execute.ts';
+import { collectFileManifest } from './file-manifest.ts';
 import { audit, snapshot } from './inventory.ts';
 import { executionJournalPath, readExecutionJournal } from './journal.ts';
 import { jsonDocument, writeJson } from './json-output.ts';
+import { previewMove } from './move-preview.ts';
+import { executeMove } from './move.ts';
+import { inspectOpf } from './opf.ts';
 import { sourcesInSnapshot, validatePlan } from './plan.ts';
 import { dryRun } from './preflight.ts';
-import { libraryKeySchema, snapshotHeaderSchema, snapshotSchema } from './records.ts';
+import { libraryKeySchema, recordIdSchema, snapshotHeaderSchema, snapshotSchema } from './records.ts';
 import { verifyRun } from './verify.ts';
 
 const help = `BookOrbit Taxonomy CLI
@@ -28,10 +33,17 @@ Usage:
   bookorbit-taxonomy apply --plan FILE [--snapshot FILE] [--dry-run] [--limit N] [--output FILE]
   bookorbit-taxonomy apply --plan FILE [--snapshot FILE] --execute [--resume] [--limit N] [--output FILE]
   bookorbit-taxonomy verify --run DIR|JOURNAL [--snapshot FILE] [--output FILE]
+  bookorbit-taxonomy manifest --root DIR [--compare FILE] [--output FILE]
+  bookorbit-taxonomy opf --file FILE [--file FILE] [--output FILE]
+  bookorbit-taxonomy attach --snapshot FILE --dock ID --book ID [--edition-evidence TEXT]
+    [--dry-run | --execute [--resume]] [--output FILE]
+  bookorbit-taxonomy move-preview --snapshot FILE --book ID --to KEY [--output FILE]
+  bookorbit-taxonomy move --snapshot FILE --book ID --to KEY [--dry-run | --execute [--resume]] [--output FILE]
 
 Configuration: BOOKORBIT_BASE_URL and BOOKORBIT_API_KEY from the environment or .env.
 JSON goes to stdout unless --output FILE is used. Status summaries go to stderr.
-Dry-run is the default. Execution updates metadata for existing books and keeps a journal beside the plan.
+Dry-run is the default. Execution imports selected Dock items or updates existing book metadata.
+Execution keeps a journal beside the plan. Resume rechecks completed steps before any further write.
 `;
 
 const options = {
@@ -45,6 +57,13 @@ const options = {
   resume: { type: 'boolean' },
   limit: { type: 'string' },
   run: { type: 'string' },
+  root: { type: 'string' },
+  compare: { type: 'string' },
+  file: { type: 'string', multiple: true },
+  dock: { type: 'string' },
+  book: { type: 'string' },
+  'edition-evidence': { type: 'string' },
+  to: { type: 'string' },
 } as const;
 
 function api() {
@@ -96,7 +115,7 @@ async function checkOutputPath(output: string | undefined, inputs: (string | und
   const resolvedInputs = await Promise.all(inputs.filter((input) => input !== undefined)
     .map((input) => realpath(input).catch(() => sameDirectoryPath(input))));
   if (resolvedInputs.includes(resolvedOutput)) {
-    usageError('Output must differ from the input plan, snapshot and execution journal');
+    usageError('Output must differ from the input paths');
   }
 }
 
@@ -116,7 +135,10 @@ async function main(args: string[]) {
   const allowed: Record<string, string[]> = {
     doctor: [], inventory: [], export: ['library'], audit: [],
     validate: ['plan', 'snapshot'], apply: ['plan', 'snapshot', 'dry-run', 'execute', 'resume', 'limit'],
-    verify: ['run', 'snapshot'],
+    verify: ['run', 'snapshot'], manifest: ['root', 'compare'], opf: ['file'],
+    attach: ['snapshot', 'dock', 'book', 'edition-evidence', 'dry-run', 'execute', 'resume'],
+    'move-preview': ['snapshot', 'book', 'to'],
+    move: ['snapshot', 'book', 'to', 'dry-run', 'execute', 'resume'],
   };
   if (!Object.hasOwn(allowed, command)) usageError(`Unknown command: ${command}`);
   const permitted = allowed[command] ?? [];
@@ -136,6 +158,66 @@ async function main(args: string[]) {
   await checkOutputPath(values.output, [values.plan, values.snapshot, journalPath, journalPath && `${journalPath}.lock`]);
 
   const output = (value: unknown) => writeJson(jsonDocument(value), values.output);
+  if (command === 'move-preview' || command === 'move') {
+    const book = recordIdSchema.safeParse(values.book);
+    const destination = libraryKeySchema.safeParse(values.to);
+    if (!values.snapshot || !book.success || !destination.success) usageError('--snapshot FILE, --book ID and --to KEY are required');
+    const snapshotPath = await realpath(values.snapshot);
+    const moveJournal = `${snapshotPath}.move-${book.data}-${destination.data}.jsonl`;
+    await checkOutputPath(values.output, [snapshotPath, moveJournal, `${moveJournal}.lock`]);
+    const source = await readJson(snapshotPath);
+    const report = values.execute ? await executeMove(api(), source, {
+      bookId: book.data, destination: destination.data, journalPath: moveJournal, resume: values.resume ?? false,
+    }) : await previewMove(api(), source, book.data, destination.data);
+    await output(report);
+    if (!report.ok) process.exitCode = 1;
+    process.stderr.write(`Move${values.execute ? '' : ' preview'}: ${report.status}.\n`);
+    return;
+  }
+  if (command === 'attach') {
+    const dock = recordIdSchema.safeParse(values.dock);
+    const book = recordIdSchema.safeParse(values.book);
+    if (!values.snapshot || !dock.success || !book.success) usageError('--snapshot FILE, --dock ID and --book ID are required');
+    const snapshotPath = await realpath(values.snapshot);
+    const attachmentJournal = `${snapshotPath}.attach-${dock.data}-${book.data}.jsonl`;
+    await checkOutputPath(values.output, [snapshotPath, attachmentJournal, `${attachmentJournal}.lock`]);
+    const report = await attachFormat(api(), await readJson(snapshotPath), {
+      dockId: dock.data, bookId: book.data, evidence: values['edition-evidence'],
+      journalPath: values.execute ? attachmentJournal : undefined, resume: values.resume ?? false,
+    });
+    await output(report);
+    if (!report.ok) process.exitCode = 1;
+    process.stderr.write(`Attach: ${report.status}.\n`);
+    return;
+  }
+  if (command === 'opf') {
+    if (!values.file?.length) usageError('--file FILE is required');
+    await checkOutputPath(values.output, values.file);
+    const files = [];
+    for (const path of values.file) files.push({ path, ...await inspectOpf(path) });
+    await output({ schemaVersion: 1, wroteToBookOrbit: false, files });
+    process.stderr.write(`Inspected ${files.length} OPF files.\n`);
+    return;
+  }
+  if (command === 'manifest') {
+    if (!values.root) usageError('--root DIR is required');
+    await checkOutputPath(values.output, [values.compare]);
+    const root = await realpath(values.root);
+    if (values.output && values.output !== '-') {
+      const paths = [resolve(values.output), await sameDirectoryPath(values.output)];
+      if (paths.some((path) => {
+        const fromRoot = relative(root, path);
+        return !isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`);
+      })) usageError('Write the manifest outside the directory being measured');
+    }
+    const baseline = values.compare ? await readJson(values.compare) : undefined;
+    const report = await collectFileManifest(root, baseline);
+    await output(report);
+    if (!report.ok) process.exitCode = 1;
+    process.stderr.write(`Manifest: ${report.files.length} files measured, ${report.skippedPaths.length} entries skipped.${report.comparison
+      ? ` ${report.comparison.missing.length} missing, ${report.comparison.extra.length} extra.\n` : '\n'}`);
+    return;
+  }
   if (command === 'verify') {
     if (!values.run) usageError('--run DIR|JOURNAL is required');
     const journal = await readExecutionJournal(await findJournal(values.run));

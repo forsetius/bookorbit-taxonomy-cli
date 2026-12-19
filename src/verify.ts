@@ -1,11 +1,14 @@
 import { ApiError } from './api-client.ts';
 import type { BookOrbit } from './bookorbit.ts';
+import { verifyImport } from './import.ts';
+import { assertDockJournalSources } from './import-checkpoints.ts';
 import type { WriteCheckpoint, readExecutionJournal } from './journal.ts';
-import { sameBookFiles, verifyNormalization } from './normalization.ts';
-import { diffChange, needsReview, sourcesInSnapshot, taxonomicCustomFields } from './plan.ts';
+import { sameBookFiles, sameMetadataLocks, verifyNormalization } from './normalization.ts';
+import { readInOrder } from './parallel-reads.ts';
+import { compareChange, needsReview, plannedMetadataLocks, sourcesInSnapshot } from './plan.ts';
 import type { Normalization, Plan, PlanIssue } from './plan.ts';
-import { canonicalJson, fingerprint, recordFingerprint, snapshotSchema } from './records.ts';
-import type { CatalogRecord, Metadata } from './records.ts';
+import { fingerprint, recordFingerprint, snapshotSchema } from './records.ts';
+import type { CatalogRecord } from './records.ts';
 import { taxonomyVersion } from './taxonomy-v1.1.ts';
 
 type ReadOnlyBookOrbit = Pick<BookOrbit, 'get'> & {
@@ -37,7 +40,7 @@ export function inspectWrite(checkpoint: WriteCheckpoint, observation: Awaited<R
     status: 'uncertain' as const,
     issues: [{ field: 'source', message: observation.error.message }],
   };
-  const verification = verifyNormalization(intent.before, book, intent.patch);
+  const verification = verifyNormalization(intent.before, book, intent.patch, intent.lockedFields);
   if (!verification.issues.length) return {
     ...result, status: 'verified' as const, issues: [], filesUnchanged: verification.filesUnchanged,
   };
@@ -55,44 +58,40 @@ export function inspectWrite(checkpoint: WriteCheckpoint, observation: Awaited<R
 }
 
 export function assertJournalSources(plan: Plan, checkpoints: ReadonlyMap<string, WriteCheckpoint>) {
-  const approvedSources = new Map(plan.items.filter((item) => item.decision === 'normalize' && !needsReview(item))
-    .map((item) => [item.source.id, item.source.fingerprint]));
+  const approvedSources = new Map(plan.items
+    .filter((item): item is Normalization => item.decision === 'normalize' && !needsReview(item))
+    .map((item) => [item.source.id, item]));
   for (const [bookId, checkpoint] of checkpoints) {
-    const { source, ...fields } = checkpoint.intent.before;
-    if (approvedSources.get(bookId) !== source.fingerprint ||
-        recordFingerprint({ kind: source.kind, id: source.id }, fields) !== source.fingerprint) {
+    const item = approvedSources.get(bookId);
+    const { before, lockedFields } = checkpoint.intent;
+    const { source, ...fields } = before;
+    if (!item || item.source.fingerprint !== source.fingerprint ||
+        recordFingerprint({ kind: source.kind, id: source.id }, fields) !== source.fingerprint ||
+        !sameMetadataLocks(lockedFields ?? before.lockedFields, plannedMetadataLocks(item, before))) {
       throw new Error('Journal contains a write intent outside the approved plan');
     }
   }
 }
 
-function compareFields(item: Normalization, baseline: CatalogRecord, current: CatalogRecord | undefined) {
-  const customValues = current?.customMetadata === undefined ? undefined : taxonomicCustomFields(current);
-  return diffChange(item, baseline).map(({ field, before, after }) => {
-    const actual = field.startsWith('customFields.')
-      ? customValues && (customValues[field.slice('customFields.'.length)] ?? null)
-      : current?.metadata[field as keyof Metadata];
-    const matches = (field === 'tags' || field === 'genres') && Array.isArray(actual) && Array.isArray(after)
-      ? canonicalJson(actual.slice().sort()) === canonicalJson(after.slice().sort())
-      : canonicalJson(actual) === canonicalJson(after);
-    return { field, before, expected: after, actual, matches: current !== undefined && matches };
-  });
-}
-
 interface VerifiedItem {
   source: Plan['items'][number]['source'];
   decision: Plan['items'][number]['decision'];
+  reason: string;
+  evidence: string[];
+  uncertainty?: Plan['items'][number]['uncertainty'];
   status: Status;
   destination?: Normalization['destination'];
   title?: string | null;
   issues?: PlanIssue[];
-  changes?: ReturnType<typeof compareFields>;
+  changes?: ReturnType<typeof compareChange>;
   filesUnchanged?: boolean;
   expectedFiles?: CatalogRecord['files'];
   observedFiles?: CatalogRecord['files'];
   observedFingerprint?: string;
   journalStatus?: NonNullable<WriteCheckpoint['observation']>['status'];
   httpStatus?: number;
+  bookId?: string;
+  recoveredFinalization?: boolean;
 }
 
 async function verifyBook(
@@ -103,9 +102,10 @@ async function verifyBook(
 ): Promise<VerifiedItem> {
   const observation = await observeBook(bookOrbit, item.source.id);
   const book = observation.book;
-  const changes = compareFields(item, baseline, book);
+  const changes = compareChange(item, baseline, book);
   const details = {
     source: item.source, decision: item.decision, title: book?.metadata.title ?? baseline.metadata.title,
+    reason: item.reason, evidence: item.evidence, uncertainty: item.uncertainty,
     destination: item.destination, changes, expectedFiles: baseline.files, observedFiles: book?.files,
     observedFingerprint: book?.source.fingerprint, filesUnchanged: book && sameBookFiles(baseline, book),
     journalStatus: checkpoint?.observation?.status, httpStatus: checkpoint?.response?.httpStatus,
@@ -148,24 +148,24 @@ export async function verifyRun(
   }
   if (sourcesInSnapshot(plan, snapshot, instanceId).length) throw new Error('Plan sources do not match the run snapshot');
   assertJournalSources(plan, journal.checkpoints);
+  assertDockJournalSources(plan, journal.dockCheckpoints, snapshot);
 
-  const items: VerifiedItem[] = [];
   const records = new Map(snapshot.records.filter(({ source }) => source.kind === 'book').map((record) => [record.source.id, record]));
-  for (const item of plan.items) {
-    const base = { source: item.source, decision: item.decision };
-    if (item.decision === 'skip') { items.push({ ...base, status: 'skipped' }); continue; }
-    if (needsReview(item)) { items.push({ ...base, status: 'review-required' }); continue; }
-    if (item.decision !== 'normalize') {
-      items.push({
-        ...base, status: 'uncertain',
-        issues: [{ field: 'decision', message: 'Verification supports only normalization of existing books' }],
-      });
-      continue;
+  const items = await readInOrder(plan.items, async (item): Promise<VerifiedItem> => {
+    const base = {
+      source: item.source, decision: item.decision, reason: item.reason, evidence: item.evidence, uncertainty: item.uncertainty,
+      destination: item.decision === 'import' || item.decision === 'normalize' ? item.destination : undefined,
+    };
+    if (item.decision === 'skip') return { ...base, status: 'skipped' };
+    if (item.decision === 'review' || needsReview(item)) return { ...base, status: 'review-required' };
+    if (item.decision === 'import') {
+      const observed = await verifyImport(bookOrbit, item, journal.dockCheckpoints.get(item.source.id));
+      return { ...base, destination: item.destination, ...observed };
     }
     const baseline = records.get(item.source.id);
     if (!baseline) throw new Error('The run snapshot is missing a source book');
-    items.push(await verifyBook(bookOrbit, item, baseline, journal.checkpoints.get(item.source.id)));
-  }
+    return verifyBook(bookOrbit, item, baseline, journal.checkpoints.get(item.source.id));
+  });
 
   const counts: Record<Status, number> = {
     verified: 0, unchanged: 0, skipped: 0, 'review-required': 0, pending: 0, conflict: 0, failed: 0, uncertain: 0,

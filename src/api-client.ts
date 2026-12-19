@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { readMoveSummary } from './move-stream.ts';
 import { recordIdSchema } from './records.ts';
 
 export class ApiError extends Error {
@@ -21,6 +22,50 @@ function retryDelay(attempt: number, header: string | null): number {
 
 const readOnlyBookQuery = /^\/api\/v1\/libraries\/[1-9]\d*\/books$/;
 const maxRetryDelay = 30_000;
+const dockFinalizePath = '/api/v1/book-dock/finalize';
+export const dockFinalizeResultSchema = z.object({
+  total: z.int().nonnegative(),
+  succeeded: z.int().nonnegative(),
+  failed: z.int().nonnegative(),
+  results: z.array(z.object({
+    fileId: z.int().positive(),
+    success: z.boolean(),
+    bookId: z.int().positive().nullish(),
+    isDuplicate: z.boolean().optional(),
+    existingBookId: z.int().positive().nullish(),
+    errorCode: z.string().regex(/^[A-Z_]{1,60}$/).optional().catch(undefined),
+  })),
+});
+const dockJobIdSchema = z.union([z.int().positive(), z.string().regex(/^[A-Za-z0-9_-]{1,80}$/)]);
+export const isExplicitWriteRejection = (status: number | undefined) =>
+  status !== undefined && [400, 401, 403, 404, 405, 412, 415, 422, 429].includes(status);
+
+export interface DockTarget { libraryId: number; folderId: number }
+const movePreviewPath = '/api/v1/books/move/preview';
+const movePreviewSchema = z.object({
+  targetLibraryId: z.int().positive(),
+  targetFolderId: z.int().positive(),
+  totalSelected: z.int().nonnegative(),
+  readyCount: z.int().nonnegative(),
+  ready: z.array(z.object({
+    bookId: z.int().positive(), currentPath: z.string(), targetPath: z.string(), layoutChange: z.string().nullable(),
+  })),
+  alreadyInTargetCount: z.int().nonnegative(),
+  collisionCount: z.int().nonnegative(),
+  collisions: z.array(z.object({
+    bookId: z.int().positive(), kind: z.string(), existingBookId: z.int().positive().nullable(), targetPath: z.string(),
+  })),
+  ineligibleCount: z.int().nonnegative(),
+  ineligible: z.array(z.object({ bookId: z.int().positive(), reason: z.string() })),
+  warnings: z.object({
+    accessLosers: z.array(z.unknown()).transform((entries) => entries.length),
+    koboImpact: z.array(z.unknown()).transform((entries) => entries.length),
+    layout: z.object({ change: z.string(), bookCount: z.int().positive() }).nullable(),
+    formatMismatches: z.array(z.object({ bookId: z.int().positive(), format: z.string() })),
+    crossDevice: z.boolean(),
+  }),
+  requiresReview: z.boolean(),
+});
 
 export class ApiClient {
   readonly origin: string;
@@ -54,21 +99,116 @@ export class ApiClient {
     const bookPath = `/api/v1/books/${recordIdSchema.parse(recordId)}`;
     const path = lockedFields === undefined ? `${bookPath}/metadata` : `${bookPath}/metadata-and-locks`;
     const payload = lockedFields === undefined ? patch : { metadata: patch, lockedFields };
-    this.assertCredentialFree(payload);
-    let response: Response;
+    const response = await this.#send('PATCH', path, payload);
+    await response.body?.cancel().catch(() => undefined);
+    return response.status;
+  }
+
+  async patchDockFile(recordId: string, target: DockTarget, selectedMetadata?: Record<string, unknown>) {
+    const path = `/api/v1/book-dock/files/${recordIdSchema.parse(recordId)}`;
+    const response = await this.#send('PATCH', path, {
+      targetLibraryId: target.libraryId, targetFolderId: target.folderId, selectedMetadata,
+    });
+    await response.body?.cancel().catch(() => undefined);
+    return response.status;
+  }
+
+  async previewDockImport(recordId: string, target: DockTarget, joinBookId?: string) {
+    const response = await this.#send('POST', `${dockFinalizePath}/preview`, this.#dockSelection(recordId, target, joinBookId));
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new ApiError('http', 'Dock finalization preview', response.status);
+    }
+    return this.#responseJson(response, 'Dock finalization preview', z.object({
+      total: z.int().nonnegative(),
+      ready: z.int().nonnegative(),
+      truncated: z.boolean().optional(),
+      items: z.array(z.object({
+        fileId: z.int().positive(), status: z.string(), libraryId: z.int().positive().nullish(),
+        newName: z.string().nullish(),
+        existingBookId: z.int().positive().nullish(), suggestedJoinBook: z.unknown().optional(),
+        joinsBook: z.object({ bookId: z.int().positive() }).nullish(),
+      })),
+    }));
+  }
+
+  async previewBookMove(recordId: string, target: DockTarget) {
+    const response = await this.#send('POST', movePreviewPath, {
+      selection: { bookIds: [Number(recordIdSchema.parse(recordId))] },
+      targetLibraryId: target.libraryId,
+      targetFolderId: target.folderId,
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new ApiError('http', 'Book move preview', response.status);
+    }
+    return this.#responseJson(response, 'Book move preview', movePreviewSchema);
+  }
+
+  async moveBook(
+    recordId: string, target: DockTarget, receive: (response: { httpStatus: number; jobId?: string }) => Promise<void>,
+  ) {
+    const bookId = Number(recordIdSchema.parse(recordId));
+    const response = await this.#send('POST', '/api/v1/books/move', {
+      selection: { bookIds: [bookId] }, targetLibraryId: target.libraryId, targetFolderId: target.folderId, collisionPolicy: 'skip',
+    }, Math.max(this.#timeout, 120_000));
+    const job = z.uuid().safeParse(response.headers.get('x-bulk-run-id'));
+    await receive({ httpStatus: response.status, jobId: job.success ? job.data : undefined });
+    if (response.status !== 200 || !response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
+      await response.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
     try {
-      response = await fetch(new URL(path, this.origin), {
-        method: 'PATCH',
+      return await readMoveSummary(response.body, bookId);
+    } catch {
+      throw new ApiError('schema', 'Book move progress', response.status);
+    }
+  }
+
+  async finalizeDockFile(recordId: string, target: DockTarget, joinBookId?: string) {
+    const response = await this.#send('POST', dockFinalizePath, this.#dockSelection(recordId, target, joinBookId), Math.max(this.#timeout, 120_000));
+    if (response.status === 202) {
+      const body = await this.#responseJson(response, 'Dock finalization', z.object({ jobId: dockJobIdSchema.optional() }))
+        .catch(() => undefined);
+      return { httpStatus: response.status, jobId: body?.jobId };
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return { httpStatus: response.status };
+    }
+    return {
+      httpStatus: response.status,
+      result: await this.#responseJson(response, 'Dock finalization', dockFinalizeResultSchema),
+    };
+  }
+
+  #dockSelection(recordId: string, target: DockTarget, joinBookId?: string) {
+    const fileId = Number(recordIdSchema.parse(recordId));
+    const joinBook = joinBookId === undefined ? undefined : { bookId: Number(recordIdSchema.parse(joinBookId)) };
+    return { fileIds: [fileId], overrides: [{ fileId, libraryId: target.libraryId, folderId: target.folderId, joinBook }] };
+  }
+
+  async #responseJson<Schema extends z.ZodType>(response: Response, route: string, schema: Schema): Promise<z.output<Schema>> {
+    try {
+      return schema.parse(this.#redact(await response.json()));
+    } catch {
+      throw new ApiError('schema', route, response.status);
+    }
+  }
+
+  async #send(method: 'PATCH' | 'POST', path: string, payload: object, timeout = this.#timeout) {
+    this.assertCredentialFree(payload);
+    try {
+      return await fetch(new URL(path, this.origin), {
+        method,
         headers: { 'X-Api-Key': this.#apiKey, 'content-type': 'application/json' },
         body: JSON.stringify(payload),
         redirect: 'manual',
-        signal: AbortSignal.timeout(this.#timeout),
+        signal: AbortSignal.timeout(timeout),
       });
     } catch {
-      throw new ApiError('network', `PATCH ${path}`);
+      throw new ApiError('network', `${method} ${path}`);
     }
-    await response.body?.cancel().catch(() => undefined);
-    return response.status;
   }
 
   async read<Schema extends z.ZodType>(

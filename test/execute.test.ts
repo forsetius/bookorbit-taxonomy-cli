@@ -5,6 +5,7 @@ import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ApiClient } from '../src/api-client.ts';
 import { BookOrbit } from '../src/bookorbit.ts';
 import { executePlan } from '../src/execute.ts';
@@ -44,6 +45,7 @@ async function fixture(context: TestContext, ids = [40], lockedFields: string[] 
   const journalPath = join(directory, 'plan.json.journal.jsonl');
   const state = {
     library: { ...initialLibrary }, outcome: 'success' as MockOutcome, beforePatch: undefined as (() => Promise<void>) | undefined,
+    beforeBookRead: undefined as ((id: number) => Promise<void>) | undefined,
   };
   context.mock.method(globalThis, 'fetch', async (input: URL, init: RequestInit) => {
     const url = new URL(input);
@@ -65,13 +67,15 @@ async function fixture(context: TestContext, ids = [40], lockedFields: string[] 
     const id = Number(match?.[1]);
     const book = books.get(id);
     assert(book, `Unexpected endpoint: ${url.pathname}`);
-    if (init.method === 'GET') return Response.json(book);
+    if (init.method === 'GET') {
+      await state.beforeBookRead?.(id);
+      return Response.json(book);
+    }
     assert.equal(init.method, 'PATCH');
     const body = JSON.parse(String(init.body));
     const withLocks = match?.[2] === '/metadata-and-locks';
     const patch = (withLocks ? body.metadata : body) as BookPatch;
     if (withLocks) {
-      assert.deepEqual(body.lockedFields, book.lockedFields);
       calls.push({ id, patch, lockedFields: body.lockedFields });
     } else {
       assert.equal(match?.[2], '/metadata');
@@ -86,6 +90,7 @@ async function fixture(context: TestContext, ids = [40], lockedFields: string[] 
     if (outcome === 'lost-before-save') throw new TypeError('Simulated network failure');
     const { customMetadata, authors, ...metadata } = patch;
     Object.assign(book, metadata, { updatedAt: '2026-12-19T11:00:00.000Z' });
+    if (withLocks) book.lockedFields = body.lockedFields;
     if (authors) book.authors = authors.map((name) => ({ name }));
     if (outcome !== 'partial-save') {
       for (const { fieldId, value } of customMetadata ?? []) {
@@ -178,6 +183,25 @@ test('changing locked metadata uses the manual editor endpoint with the original
   assert.equal(resumed.requestAttempts, 0);
 });
 
+test('a lock-only plan preserves unrelated locks and verifies both the added and removed lock', async (context) => {
+  const { api, sourceSnapshot, plan, books, calls, journalPath } = await fixture(context, [40], ['subtitle', 'tags']);
+  const [item] = plan.items;
+  assert(item?.decision === 'normalize');
+  const lockingPlan = { ...plan, items: [{
+    ...item, taxonomy: { genres: ['Popular History'], tags: [], customFields: {} },
+    metadataPatch: undefined, locks: { genres: true, tags: false },
+  }] };
+  const result = await executePlan(api, lockingPlan, sourceSnapshot, { journalPath, resume: false });
+  assert.equal(result.summary.verified, 1);
+  assert.deepEqual(calls, [{ id: 40, patch: {}, lockedFields: ['subtitle', 'genres'] }]);
+  assert.deepEqual(books.get(40)?.lockedFields, ['subtitle', 'genres']);
+  const verified = await verifyRun(api, await readExecutionJournal(journalPath), lockingPlan, sourceSnapshot);
+  assert.equal(verified.ok, true);
+  assert.deepEqual(verified.items[0]?.changes?.map(({ field, matches }) => [field, matches]), [
+    ['locks.genres', true], ['locks.tags', true],
+  ]);
+});
+
 test('resume reconciles ambiguous responses and partial updates without resending either write', async (context) => {
   for (const outcome of ['lost-before-save', 'partial-save', 500] as const) {
     await context.test(String(outcome), async (nested) => {
@@ -245,7 +269,7 @@ test('interruption completes an in-flight write and leaves the next book for res
   assert.deepEqual(calls.map(({ id }) => id), [40, 41]);
 });
 
-test('stale sources, active file operations, and actionable imports are blocked before a PATCH', async (context) => {
+test('stale sources and active file operations are blocked before a metadata PATCH', async (context) => {
   const { api, sourceSnapshot, plan, state, books, calls, journalPath } = await fixture(context, [40, 41]);
   state.library.fileWriteEnabled = true;
   const changed = books.get(40);
@@ -255,17 +279,6 @@ test('stale sources, active file operations, and actionable imports are blocked 
   assert.equal(result.summary.conflict, 2);
   assert(result.items[0]?.issues?.some(({ field }) => field === 'source.fingerprint'));
   assert(result.items[1]?.issues?.some(({ message }) => message.includes('file write and rename')));
-  assert.equal(calls.length, 0);
-
-  const first = plan.items[0];
-  const bookRecord = sourceSnapshot.records[0];
-  assert(first?.decision === 'normalize' && bookRecord);
-  const { source: sourceReference, ...fields } = bookRecord;
-  const dock = createRecord('dock', Number(sourceReference.id), fields);
-  const importPlan = { ...plan, items: [{ ...first, decision: 'import' as const, source: { ...dock.source, kind: 'dock' as const } }] };
-  const importSnapshot = { ...sourceSnapshot, records: [dock] };
-  const refused = await executePlan(api, importPlan, importSnapshot, { journalPath, resume: false });
-  assert(refused.issues.some(({ field }) => field === 'decision'));
   assert.equal(calls.length, 0);
 });
 
@@ -308,6 +321,7 @@ test('verification uses live reads, leaves journal bytes intact and reports unex
   assert.equal(report.ok, false);
   assert.equal(report.summary.verified, 1);
   assert.equal(report.summary.pending, 1);
+  assert.deepEqual(report.summary.byLibrary.nonfiction, { verified: 1, pending: 1 });
   assert.equal(report.items[0]?.filesUnchanged, true);
   assert.equal(report.items[0]?.observedFiles?.[0]?.format, 'epub');
   assert(report.items[0]?.changes?.some(({ field, matches }) => field === 'tags' && matches));
@@ -322,6 +336,59 @@ test('verification uses live reads, leaves journal bytes intact and reports unex
   assert(drift.items[0]?.issues?.some(({ field }) => field === 'metadata.tags'));
   assert.equal(calls.length, 1);
   assert.equal(await readFile(journalPath, 'utf8'), torn);
+});
+
+test('verification keeps plan order with four concurrent reads and execution writes one book at a time', async (context) => {
+  const ids = [46, 42, 44, 43, 40, 45, 41];
+  const { api, sourceSnapshot, plan, calls, journalPath, state } = await fixture(context, ids);
+  let activeWrites = 0;
+  let peakWrites = 0;
+  state.beforePatch = async () => {
+    peakWrites = Math.max(peakWrites, ++activeWrites);
+    await delay(1);
+    activeWrites--;
+  };
+  const run = await executePlan(api, plan, sourceSnapshot, { journalPath, resume: false });
+  assert.equal(run.summary.verified, ids.length);
+  assert.equal(peakWrites, 1);
+  assert.deepEqual(calls.map(({ id }) => id), ids);
+
+  let activeReads = 0;
+  let peakReads = 0;
+  const completed: number[] = [];
+  state.beforeBookRead = async (id) => {
+    peakReads = Math.max(peakReads, ++activeReads);
+    await delay(id === ids[0] ? 30 : 1);
+    completed.push(id);
+    activeReads--;
+  };
+  const originalJournal = await readFile(journalPath, 'utf8');
+  const report = await verifyRun(api, await readExecutionJournal(journalPath), plan, sourceSnapshot);
+  assert.equal(peakReads, 4);
+  assert.notEqual(completed[0], ids[0]);
+  assert.deepEqual(report.items.map(({ source }) => source.id), ids.map(String));
+  assert.equal(report.summary.verified, ids.length);
+  assert.equal(calls.length, ids.length);
+  assert.equal(await readFile(journalPath, 'utf8'), originalJournal);
+});
+
+test('execution and verification report approved and review-required records per library with their rationale', async (context) => {
+  const { api, sourceSnapshot, plan, calls, journalPath } = await fixture(context, [40, 41]);
+  const [approved, review] = plan.items;
+  assert(approved?.decision === 'normalize' && review?.decision === 'normalize');
+  const reviewedPlan = { ...plan, items: [
+    approved,
+    { ...review, uncertainty: 'high' as const, reason: 'Unconfirmed edition', evidence: ['Check copyright date'] },
+  ] };
+  const run = await executePlan(api, reviewedPlan, sourceSnapshot, { journalPath, resume: false });
+  assert.deepEqual(run.summary.byLibrary.nonfiction, { verified: 1, 'review-required': 1 });
+  assert.equal(run.items[1]?.reason, 'Unconfirmed edition');
+  assert.deepEqual(run.items[1]?.evidence, ['Check copyright date']);
+  const report = await verifyRun(api, await readExecutionJournal(journalPath), reviewedPlan, sourceSnapshot);
+  assert.deepEqual(report.summary.byLibrary, run.summary.byLibrary);
+  assert.equal(report.items[1]?.uncertainty, 'high');
+  assert.equal(report.items[1]?.reason, run.items[1]?.reason);
+  assert.equal(calls.length, 1);
 });
 
 test('verification reconciles a lost response by readback and checks the journal fingerprints', async (context) => {
