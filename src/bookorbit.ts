@@ -85,6 +85,7 @@ const bookDetailSchema = metadataSchema.extend({
   id,
   libraryId: id,
   status: z.string(),
+  folderPath: z.string().nullish(),
   updatedAt: z.string().nullish(),
   authors: z.array(z.object({ name: z.string() })),
   audioMetadata: z.object({ narrators: z.array(z.string()).nullish() }).nullish(),
@@ -99,6 +100,7 @@ const bookDetailSchema = metadataSchema.extend({
     id,
     format: z.string().nullable(),
     role: z.string(),
+    absolutePath: z.string().nullish(),
     sizeBytes: z.int().nonnegative().nullable(),
     filename: z.string().nullable(),
     fileHash: z.string().nullish(),
@@ -277,14 +279,25 @@ export class BookOrbit {
   }
 
   async get(kind: RecordKind, recordId: string): Promise<CatalogRecord> {
+    if (kind === 'book') return bookRecord(await this.#bookDetail(recordId));
     const safeId = recordIdSchema.parse(recordId);
-    const record = kind === 'dock'
-      ? dockRecord(await this.client.read(`/api/v1/book-dock/files/${safeId}`, dockItemSchema))
-      : bookRecord(await this.client.read(`/api/v1/books/${safeId}`, bookDetailSchema, {
-        query: new URLSearchParams({ deferReadAloudSync: 'true' }),
-      }));
-    if (record.source.id !== safeId) throw new ApiError('schema', `read ${kind} record #${safeId}`);
+    const record = dockRecord(await this.client.read(`/api/v1/book-dock/files/${safeId}`, dockItemSchema));
+    if (record.source.id !== safeId) throw new ApiError('schema', `read Dock record #${safeId}`);
     return record;
+  }
+
+  async #bookDetail(recordId: string) {
+    const safeId = recordIdSchema.parse(recordId);
+    const detail = await this.client.read(`/api/v1/books/${safeId}`, bookDetailSchema, {
+      query: new URLSearchParams({ deferReadAloudSync: 'true' }),
+    });
+    if (String(detail.id) !== safeId) throw new ApiError('schema', `read book record #${safeId}`);
+    return detail;
+  }
+
+  async readImportedBook(recordId: string) {
+    const detail = await this.#bookDetail(recordId);
+    return { book: bookRecord(detail), folderPath: detail.folderPath, files: detail.files };
   }
 
   async readDockSource(recordId: string) {

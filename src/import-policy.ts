@@ -37,7 +37,7 @@ export async function checkImportPreview(bookOrbit: BookOrbit, dockId: string, t
     if (preview.total === 1 && preview.ready === 1 && !preview.truncated && preview.items.length === 1 &&
         item?.fileId === Number(dockId) && item.status === 'ready' && item.libraryId === target.libraryId &&
         item.existingBookId == null && item.suggestedJoinBook == null && item.joinsBook == null) {
-      return { status: 'ready' as const };
+      return { status: 'ready' as const, newName: item.newName ?? undefined };
     }
     return {
       status: 'blocked' as const,

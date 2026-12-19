@@ -26,9 +26,9 @@ Raport `doctor` określa udane próby jako `verified`. Operacja odczytu szczegó
 | Operacja upstream v3.13.0 | Istotne zachowanie do sprawdzenia na instalacji |
 |---|---|
 | `PATCH /api/v1/book-dock/files/:id` | Przesłanie `selectedMetadata` zastępuje warstwę wybraną. Adapter zapisu musi zachować wcześniej wybrane pola i sprawdzić politykę ustawień Docka przed operacją. |
-| `POST /api/v1/book-dock/finalize/preview` | Podgląd bez zapisu, używany w dry-run oraz bezpośrednio przed finalizacją. CLI wymaga wyniku `ready` dla wskazanego ID i osobnego rekordu bez sugestii scalenia. |
+| `POST /api/v1/book-dock/finalize/preview` | Podgląd bez zapisu, używany w dry-run oraz bezpośrednio przed finalizacją. CLI zapisuje podaną przez serwer ścieżkę docelową pliku głównego, gdy wynik wskazuje osobny rekord bez sugestii scalenia. |
 | `GET /api/v1/admin/book-request-automation` | `importFormats: all` jest wymagane przy imporcie kilku formatów treści w jednej pozycji Docka. |
-| `POST /api/v1/book-dock/finalize` | Kod v3.13.0 zwraca wynik synchronicznie. CLI wymaga terminalnego sukcesu i nowego `bookId` dla pojedynczej wskazanej pozycji. Po utracie odpowiedzi lub przy samym HTTP 202 dziennik pozostawia import do uzgodnienia z serwerem. |
+| `POST /api/v1/book-dock/finalize` | Kod v3.13.0 zwraca wynik synchronicznie. CLI wymaga terminalnego sukcesu i nowego `bookId` albo jednoznacznego odczytu po przerwaniu. Po utracie odpowiedzi `--resume` może uzgodnić wynik na podstawie stanu Docka, katalogu, dokładnej ścieżki pliku głównego, metadanych i listy plików. Samo HTTP 202 pozostaje wynikiem niepewnym. |
 | `PATCH /api/v1/books/:id/metadata` | `genres`, `tags`, seria oraz `customMetadata` z wartościami opartymi na `fieldId`. Szczególnie istotne jest odtworzenie semantyki `null`, pominięcia i pustych list oraz wpływu ustawień zapisu do pliku. |
 | `PATCH /api/v1/books/:id/metadata-and-locks` | Atomowy zapis ręcznej edycji metadanych i docelowych blokad. CLI używa go, gdy zatwierdzony plan zmienia zablokowane pole, i przekazuje bieżący zestaw blokad. |
 | `POST /api/v1/books/move/preview`, `POST /api/v1/books/move` | Przenoszenie istniejącego rekordu jest rozszerzeniem po pilocie. |

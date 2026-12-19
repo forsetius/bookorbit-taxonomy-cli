@@ -99,6 +99,7 @@ export class ApiClient {
       truncated: z.boolean().optional(),
       items: z.array(z.object({
         fileId: z.int().positive(), status: z.string(), libraryId: z.int().positive().nullish(),
+        newName: z.string().nullish(),
         existingBookId: z.int().positive().nullish(), suggestedJoinBook: z.unknown().optional(), joinsBook: z.unknown().optional(),
       })),
     }));

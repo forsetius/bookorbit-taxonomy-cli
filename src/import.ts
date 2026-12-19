@@ -2,8 +2,9 @@ import { z } from 'zod';
 import { ApiError, isExplicitWriteRejection } from './api-client.ts';
 import type { BookOrbit } from './bookorbit.ts';
 import { mapLibraries } from './discovery.ts';
-import { finalizedBookId } from './import-checkpoints.ts';
+import { finalizationRecovery, finalizedBookId } from './import-checkpoints.ts';
 import type { DockCheckpoint, DockEvent } from './import-checkpoints.ts';
+import { importFilesMatch, plannedImportPath, recoverImport } from './import-recovery.ts';
 import { prepareNormalization, sameBookFiles, verifyNormalization } from './normalization.ts';
 import type { Change, Plan, PlanIssue } from './plan.ts';
 import { compareChange } from './plan.ts';
@@ -26,6 +27,7 @@ interface ImportResult {
   fileCount?: number;
   changedFields?: string[];
   changes?: ReturnType<typeof compareChange>;
+  recoveredFinalization?: boolean;
 }
 type ImportObservation = Omit<ImportResult, 'status'> & { status: Exclude<ImportStatus, 'deferred'> };
 
@@ -51,26 +53,6 @@ function selectedForImport(item: ImportItem, source: DockSource) {
     selected.externalProviderLinks = null;
   }
   return selected;
-}
-
-function fileKind(file: CatalogRecord['files'][number]) {
-  const format = file.format ?? file.name?.match(/\.([^.]+)$/)?.[1];
-  return canonicalJson([file.role === 'primary' ? 'content' : file.role, format?.toLowerCase()]);
-}
-
-function importFilesMatch(source: CatalogRecord, book: CatalogRecord) {
-  if (source.files.length !== book.files.length) return false;
-  const remaining = book.files.slice();
-  const expected = source.files.slice().sort((first, second) =>
-    Number(first.sizeBytes === null) - Number(second.sizeBytes === null));
-  for (const file of expected) {
-    const index = remaining.findIndex((observed) => fileKind(file) === fileKind(observed) &&
-      (file.sizeBytes === null || file.sizeBytes === observed.sizeBytes) &&
-      (!file.reportedHash || !observed.reportedHash || file.reportedHash === observed.reportedHash));
-    if (index < 0) return false;
-    remaining.splice(index, 1);
-  }
-  return true;
 }
 
 const nativeBibliography = [
@@ -126,7 +108,7 @@ async function observeRecord(bookOrbit: Pick<BookOrbit, 'get'>, kind: 'book' | '
 async function observeImport(
   bookOrbit: Pick<BookOrbit, 'get'>, item: ImportItem, checkpoint: DockCheckpoint,
 ): Promise<{ book?: CatalogRecord; result: ImportObservation }> {
-  const bookId = finalizedBookId(checkpoint.finalization);
+  const bookId = finalizedBookId(checkpoint);
   if (!bookId) return {
     result: checkpoint.finalizing ? uncertainFinalization(checkpoint) : { status: 'pending' as const },
   };
@@ -135,9 +117,15 @@ async function observeImport(
   const result = {
     bookId, httpStatus: checkpoint.finalization?.httpStatus, expectedFiles: checkpoint.stage.before.files,
     observedFiles: book?.files, fileCount: book?.files.length, observedFingerprint: book?.source.fingerprint,
-    changes, changedFields: changes.map(({ field }) => field),
+    changes, changedFields: changes.map(({ field }) => field), recoveredFinalization: checkpoint.recovered ? true : undefined,
   };
   if (!book) return { result: { ...result, status: 'uncertain' as const, issues: [{ field: 'bookId', message: error.message }] } };
+  if (checkpoint.recovered && !checkpoint.post && !checkpoint.verified &&
+      book.source.fingerprint !== checkpoint.recovered.fingerprint) {
+    return { result: { ...result, status: 'conflict' as const, issues: [
+      { field: 'bookId', message: 'The recovered book changed before its metadata could be reconciled' },
+    ] } };
+  }
   if (book.libraryId !== checkpoint.stage.target.libraryId || !importFilesMatch(checkpoint.stage.before, book)) {
     return { result: { ...result, status: 'conflict' as const, issues: [
       { field: 'source.files', message: 'Imported library or API-reported file roles, formats or sizes differ from the approved Dock unit' },
@@ -200,6 +188,7 @@ interface ImportExecution {
   checkpoint: () => DockCheckpoint | undefined;
   record: (event: DockEvent) => Promise<void>;
   requestStarted: () => void;
+  resume: boolean;
   signal?: AbortSignal;
 }
 
@@ -211,6 +200,7 @@ export async function executeImport(
   const dockId = item.source.id;
   const event = () => ({ dockId, at: new Date().toISOString() });
   let checkpoint = execution.checkpoint();
+  const canRecover = execution.resume && !!checkpoint?.finalizing;
   try {
     if (!checkpoint) {
       const preflight = await dryRun(bookOrbit, { ...plan, items: [item] }, snapshot);
@@ -268,8 +258,9 @@ export async function executeImport(
       }
       const stagedItem = { ...item, source: { ...current.record.source, kind: 'dock' as const } };
       const preflight = await dryRun(bookOrbit, { ...plan, items: [stagedItem] }, { ...snapshot, records: [current.record] });
-      if (!preflight.ok || preflight.items[0]?.status !== 'ready') {
-        return { status: 'conflict', issues: preflight.items[0]?.issues ?? preflight.issues };
+      const candidate = preflight.items[0];
+      if (!preflight.ok || candidate?.status !== 'ready') {
+        return { status: 'conflict', issues: candidate?.issues ?? preflight.issues };
       }
       const existing = new Set<number>();
       for await (const card of bookOrbit.bookCards(stage.target.libraryId)) existing.add(card.id);
@@ -278,7 +269,10 @@ export async function executeImport(
         return { status: 'conflict', issues: [{ field: 'source', message: 'Dock source changed before finalization' }] };
       }
       if (execution.signal?.aborted) return stopped;
-      await execution.record({ ...event(), type: 'dock-finalize-requested' });
+      const primaryPath = plannedImportPath(candidate.target?.folderPath, candidate.importChecks?.previewName);
+      const recovery = primaryPath ? { existingBookIds: [...existing].map(String), primaryPath } : undefined;
+      bookOrbit.client.assertCredentialFree(recovery);
+      await execution.record({ ...event(), type: 'dock-finalize-requested', recovery });
       execution.requestStarted();
       try {
         const answer = await bookOrbit.client.finalizeDockFile(dockId, stage.target);
@@ -289,8 +283,15 @@ export async function executeImport(
         await execution.record({ ...event(), type: 'dock-finalize-response', httpStatus: error.status });
       }
     }
-    if (!finalizedBookId(checkpoint.finalization)) return uncertainFinalization(checkpoint);
     if (execution.signal?.aborted) return stopped;
+    if (!finalizedBookId(checkpoint)) {
+      const recovery = canRecover ? finalizationRecovery(checkpoint) : undefined;
+      const book = recovery ? await recoverImport(bookOrbit, item, stage, recovery) : undefined;
+      if (!book) return uncertainFinalization(checkpoint);
+      await execution.record({
+        ...event(), type: 'dock-finalize-reconciled', bookId: book.source.id, fingerprint: book.source.fingerprint,
+      });
+    }
 
     const observed = await observeImport(bookOrbit, item, checkpoint);
     if (observed.result.status === 'verified' && observed.book) {
@@ -343,7 +344,7 @@ export async function executeImport(
   } catch (error) {
     if (!(error instanceof ApiError)) throw error;
     return {
-      status: checkpoint ? 'uncertain' : 'failed', bookId: finalizedBookId(checkpoint?.finalization),
+      status: checkpoint ? 'uncertain' : 'failed', bookId: finalizedBookId(checkpoint),
       issues: [{ field: 'source', message: error.message }], httpStatus: error.status,
     };
   }

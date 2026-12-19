@@ -17,13 +17,25 @@ const stage = event.extend({
 });
 const staged = event.extend({ type: z.literal('dock-staged'), fingerprint: fingerprintSchema });
 const stageResponse = event.extend({ type: z.literal('dock-stage-response'), httpStatus });
-const finalize = event.extend({ type: z.literal('dock-finalize-requested') });
+const recoveryEvidence = z.strictObject({
+  existingBookIds: z.array(recordIdSchema),
+  primaryPath: z.string().startsWith('/').min(2),
+});
+const finalize = event.extend({
+  type: z.literal('dock-finalize-requested'),
+  recovery: recoveryEvidence.optional(),
+});
 const finalization = event.extend({
   type: z.literal('dock-finalize-response'),
   httpStatus,
   result: dockFinalizeResultSchema.optional(),
   jobId: z.union([databaseId, z.string().regex(/^[A-Za-z0-9_-]{1,80}$/)]).optional(),
   existingTarget: z.boolean().optional(),
+});
+const recovered = event.extend({
+  type: z.literal('dock-finalize-reconciled'),
+  bookId: recordIdSchema,
+  fingerprint: fingerprintSchema,
 });
 const post = event.extend({
   type: z.literal('dock-post-requested'),
@@ -34,8 +46,11 @@ const post = event.extend({
 const postResponse = event.extend({ type: z.literal('dock-post-response'), httpStatus });
 const verified = event.extend({ type: z.literal('dock-verified'), book: recordSchema });
 
-export const dockEventSchema = z.discriminatedUnion('type', [stage, stageResponse, staged, finalize, finalization, post, postResponse, verified]);
+export const dockEventSchema = z.discriminatedUnion('type', [
+  stage, stageResponse, staged, finalize, finalization, recovered, post, postResponse, verified,
+]);
 export type DockEvent = z.infer<typeof dockEventSchema>;
+export type DockRecoveryEvidence = z.infer<typeof recoveryEvidence>;
 
 export interface DockCheckpoint {
   stage: z.infer<typeof stage>;
@@ -43,19 +58,28 @@ export interface DockCheckpoint {
   staged?: z.infer<typeof staged>;
   finalizing?: z.infer<typeof finalize>;
   finalization?: z.infer<typeof finalization>;
+  recovered?: z.infer<typeof recovered>;
   post?: z.infer<typeof post>;
   postResponse?: z.infer<typeof postResponse>;
   verified?: z.infer<typeof verified>;
 }
 
-export function finalizedBookId(finalization: DockCheckpoint['finalization']) {
-  const { httpStatus, result, dockId, existingTarget } = finalization ?? {};
+export function finalizedBookId(checkpoint: DockCheckpoint | undefined) {
+  if (checkpoint?.recovered) return checkpoint.recovered.bookId;
+  const { httpStatus, result, dockId, existingTarget } = checkpoint?.finalization ?? {};
   const entry = result?.results[0];
   if (httpStatus !== undefined && httpStatus >= 200 && httpStatus < 300 && httpStatus !== 202 &&
       result?.total === 1 && result.succeeded === 1 && result.failed === 0 && result.results.length === 1 &&
       entry?.fileId === Number(dockId) && entry.success && entry.bookId != null &&
       !entry.isDuplicate && entry.existingBookId == null && !existingTarget) return String(entry.bookId);
   return undefined;
+}
+
+export function finalizationRecovery(checkpoint: DockCheckpoint | undefined) {
+  const recorded = checkpoint?.finalization;
+  if (checkpoint?.recovered || recorded?.result || recorded?.existingTarget || recorded?.httpStatus === 202 ||
+      (recorded?.httpStatus !== undefined && recorded.httpStatus >= 300 && recorded.httpStatus < 500)) return undefined;
+  return checkpoint?.finalizing?.recovery;
 }
 
 export function applyDockEvent(checkpoints: Map<string, DockCheckpoint>, next: DockEvent) {
@@ -66,11 +90,16 @@ export function applyDockEvent(checkpoints: Map<string, DockCheckpoint>, next: D
     return;
   }
   if (!prior || prior.verified) throw new Error('Invalid Dock checkpoint sequence in journal');
-  const bookId = finalizedBookId(prior.finalization);
+  const bookId = finalizedBookId(prior);
   if (next.type === 'dock-stage-response' && !prior.stageResponse && !prior.staged) prior.stageResponse = next;
   else if (next.type === 'dock-staged' && !prior.staged) prior.staged = next;
   else if (next.type === 'dock-finalize-requested' && prior.staged && !prior.finalizing) prior.finalizing = next;
-  else if (next.type === 'dock-finalize-response' && prior.finalizing && !prior.finalization) prior.finalization = next;
+  else if (next.type === 'dock-finalize-response' && prior.finalizing && !prior.finalization && !prior.recovered) prior.finalization = next;
+  else if (next.type === 'dock-finalize-reconciled') {
+    const recovery = finalizationRecovery(prior);
+    if (!recovery || recovery.existingBookIds.includes(next.bookId)) throw new Error('Invalid Dock recovery in journal');
+    prior.recovered = next;
+  }
   else if (next.type === 'dock-post-requested' && bookId && Object.keys(next.patch).length &&
       next.before.source.kind === 'book' && next.before.source.id === bookId &&
       next.before.libraryId === prior.stage.target.libraryId &&

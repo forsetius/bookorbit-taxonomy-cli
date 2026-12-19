@@ -23,7 +23,7 @@ interface ItemResult {
   evidence: string[];
   status: Status;
   destination?: Change['destination'];
-  target?: { libraryId: number; folderId?: number };
+  target?: { libraryId: number; folderId?: number; folderPath?: string };
   files?: CatalogRecord['files'];
   fileEvidence?: CatalogRecord['fileEvidence'];
   changes?: ReturnType<typeof diffChange>;
@@ -34,6 +34,7 @@ interface ItemResult {
   warnings?: string[];
   importChecks?: Omit<Awaited<ReturnType<typeof inspectImportTarget>>, 'issues'> & {
     preview?: Awaited<ReturnType<typeof checkImportPreview>>['status'];
+    previewName?: string;
   };
 }
 
@@ -220,6 +221,7 @@ export async function dryRun(bookOrbit: BookOrbit, plan: Plan, value: unknown, l
             libraryId: mapping.library.id, folderId: mapping.folderId,
           });
           importChecks.preview = preview.status;
+          if (preview.status === 'ready') importChecks.previewName = preview.newName;
           if (preview.issue) issues.push(preview.issue);
         }
       } catch (error) {
@@ -231,7 +233,10 @@ export async function dryRun(bookOrbit: BookOrbit, plan: Plan, value: unknown, l
     results.push({
       ...base,
       status: issues.length ? 'conflict' : changes.length || item.decision === 'import' ? 'ready' : 'unchanged',
-      target: mapping.library ? { libraryId: mapping.library.id, folderId: mapping.folderId } : undefined,
+      target: mapping.library ? {
+        libraryId: mapping.library.id, folderId: mapping.folderId,
+        folderPath: item.decision === 'import' ? mapping.library.folders.find(({ id }) => id === mapping.folderId)?.path : undefined,
+      } : undefined,
       files: source.files,
       fileEvidence: source.fileEvidence,
       changes,

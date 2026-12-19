@@ -89,7 +89,8 @@ node dist/cli.js apply --plan runs/001/plan.json --snapshot runs/001/dock.json \
 
 - CLI sprawdza aktualność źródła, auto-finalizację, dopuszczalne formaty, duplikaty oraz podgląd BookOrbit. Dla kilku plików wymaga biblioteki w trybie folder jako książka. POBI i sugestie scalenia trafiają do ręcznego przeglądu.
 - CLI zapisuje cel i wybrane metadane w Docku, odczytuje wynik, sprawdza podgląd ponownie i wysyła finalizację dla jednego ID. Po potwierdzeniu ID nowej książki odczytuje jej pliki i uzupełnia pola własne oraz pozostałe zmiany z planu. Weryfikacja obejmuje role, formaty i dostępne rozmiary raportowane przez API.
-- Wznowienie kontynuuje od potwierdzonego etapu. Po utracie odpowiedzi finalizacji lub samym HTTP 202 pokazuje `uncertain`. BookOrbit 3.13 zwraca wynik synchronicznie, więc w tych przypadkach potrzebne jest sprawdzenie wyniku w BookOrbit. Żądanie finalizacji nie jest ponawiane.
+- Wznowienie kontynuuje od potwierdzonego etapu. Gdy zabrakło odpowiedzi finalizacji, `--resume` porównuje katalog ze stanem zapisanym przed importem. Może przejść do zapisu pozostałych metadanych, gdy źródło zniknęło z Docka, a dokładnie jeden nowy rekord pasuje do ścieżki z podglądu, wydania i kompletu plików. Wynik `recoveredFinalization` oznacza, że identyfikator książki ustalono z tego porównania.
+- Niejednoznaczny wynik oraz samo HTTP 202 pozostają `uncertain` i wymagają sprawdzenia w BookOrbit. Dzienniki utworzone przed dodaniem danych z podglądu pozwalają wznowić import z zapisanym ID książki. Żądanie finalizacji nie jest ponawiane.
 
 ## Weryfikacja przebiegu
 

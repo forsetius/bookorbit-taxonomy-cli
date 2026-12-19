@@ -83,6 +83,7 @@ interface VerifiedItem {
   journalStatus?: NonNullable<WriteCheckpoint['observation']>['status'];
   httpStatus?: number;
   bookId?: string;
+  recoveredFinalization?: boolean;
 }
 
 async function verifyBook(

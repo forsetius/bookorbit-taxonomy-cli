@@ -2,7 +2,7 @@ import { ApiError, isExplicitWriteRejection } from './api-client.ts';
 import { BookOrbit } from './bookorbit.ts';
 import { mapLibraries } from './discovery.ts';
 import { executeImport } from './import.ts';
-import { assertDockJournalSources } from './import-checkpoints.ts';
+import { assertDockJournalSources, finalizationRecovery, finalizedBookId } from './import-checkpoints.ts';
 import { withJournal } from './journal.ts';
 import type { JournalRun } from './journal.ts';
 import { prepareNormalization } from './normalization.ts';
@@ -31,6 +31,7 @@ interface ExecutionItem {
   expectedFiles?: CatalogRecord['files'];
   observedFiles?: CatalogRecord['files'];
   changes?: ReturnType<typeof compareChange>;
+  recoveredFinalization?: boolean;
 }
 
 interface ExecuteOptions {
@@ -97,8 +98,9 @@ export async function executePlan(bookOrbit: BookOrbit, plan: Plan, value: unkno
       if (item.decision === 'import') {
         const checkpoint = journal.dockCheckpoints.get(item.source.id);
         const details = { ...base, destination: item.destination };
+        const unresolved = checkpoint?.finalizing && !finalizedBookId(checkpoint);
         const readOnly = !!checkpoint?.verified || (!!checkpoint?.post && !isExplicitWriteRejection(checkpoint.postResponse?.httpStatus)) ||
-          (!!checkpoint?.finalizing && !checkpoint.finalization);
+          (unresolved && !finalizationRecovery(checkpoint));
         if (options.signal?.aborted || (!readOnly && (halted || (options.limit !== undefined && selected >= options.limit)))) {
           results.push({ ...details, status: 'deferred' });
           continue;
@@ -108,6 +110,7 @@ export async function executePlan(bookOrbit: BookOrbit, plan: Plan, value: unkno
           checkpoint: () => journal.dockCheckpoints.get(item.source.id),
           record: journal.record,
           requestStarted: () => { requestAttempts++; },
+          resume: options.resume,
           signal: options.signal,
         });
         const status = result.status === 'pending' ? 'uncertain' : result.status;

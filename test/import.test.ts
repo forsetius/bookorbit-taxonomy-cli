@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -31,6 +31,8 @@ const expectedPatch = { targetLibraryId: 8, targetFolderId: 25, selectedMetadata
   externalProviderLinks: null, pageCount: 241,
 } };
 const expectedFinalize = { fileIds: [dockId], overrides: [{ fileId: dockId, libraryId: 8, folderId: 25 }] };
+const previewName = 'Ada Example/The Expedition/Filed Expedition.epub';
+const bookFolder = '/books/nonfiction/Ada Example/The Expedition';
 
 async function fixture(context: TestContext, pageCounts: { dock: number; book: number | null } = { dock: 241, book: 241 }) {
   const directory = await mkdtemp(join(tmpdir(), 'bookorbit-import-'));
@@ -45,10 +47,11 @@ async function fixture(context: TestContext, pageCounts: { dock: number; book: n
     },
     book: {
       ...bookMetadata, authors: [{ name: 'Ada Example' }], subtitle: 'A report', genres: ['Reportage'], tags: ['topic:exploration'],
-      publisher: 'Expedition Books', pageCount: pageCounts.book, id: bookId, libraryId: 8, status: 'ready', lockedFields: [],
+      publisher: 'Expedition Books', pageCount: pageCounts.book, id: bookId, libraryId: 8, status: 'present', lockedFields: [],
+      folderPath: bookFolder,
       files: files.map((file, index) => ({
         id: 100 + index, filename: 'Filed ' + file.fileName, format: file.format ?? 'opf',
-        sizeBytes: file.fileSize, role: index === 0 ? 'primary' : file.role,
+        sizeBytes: file.fileSize, role: index === 0 ? 'primary' : file.role, absolutePath: bookFolder + '/Filed ' + file.fileName,
       })),
       customMetadata: [] as { fieldId: number; key: string; type: string; value: string }[],
     },
@@ -58,13 +61,15 @@ async function fixture(context: TestContext, pageCounts: { dock: number; book: n
     },
     autoFinalize: false,
     previewJoin: false,
+    previewName: previewName as string | undefined,
     existingBook: false,
+    secondMatch: false,
     filed: false,
     importFormats: 'all',
     loseStage: false,
     losePost: false,
     rejectPost: false,
-    finalizeMode: 'success' as 'success' | 'lost' | 'accepted' | 'partial',
+    finalizeMode: 'success' as 'success' | 'lost' | 'accepted' | 'partial' | 'lost-before-save',
     beforeFinalizeResponse: undefined as (() => void) | undefined,
     writes: [] as [string, unknown][],
     calls: [] as string[],
@@ -94,13 +99,14 @@ async function fixture(context: TestContext, pageCounts: { dock: number; book: n
       case 'GET /api/v1/book-dock/files/50':
         return state.filed ? new Response(null, { status: 404 }) : Response.json(state.dock);
       case 'POST /api/v1/libraries/8/books': {
-        const items = state.filed || state.existingBook ? [{ id: bookId, title: 'Existing card', status: 'ready' }] : [];
+        const items = state.filed || state.existingBook ? [{ id: bookId, title: 'Existing card', status: 'present' }] : [];
+        if (state.filed && state.secondMatch) items.push({ id: 72, title: state.book.title, status: 'present' });
         return Response.json({ items, total: items.length, page: 0, size: 200 });
       }
       case 'POST /api/v1/book-dock/finalize/preview':
         assert.deepEqual(JSON.parse(String(init.body)), expectedFinalize);
         return Response.json({
-          total: 1, ready: 1, items: [{ fileId: dockId, status: 'ready', libraryId: 8,
+          total: 1, ready: 1, items: [{ fileId: dockId, status: 'ready', libraryId: 8, newName: state.previewName,
             ...(state.previewJoin && { joinsBook: { bookId } }) }],
         });
       case 'PATCH /api/v1/book-dock/files/50': {
@@ -117,6 +123,7 @@ async function fixture(context: TestContext, pageCounts: { dock: number; book: n
         state.writes.push(['finalize', body]);
         const journal = await readExecutionJournal(journalPath);
         assert(journal.dockCheckpoints.get('50')?.finalizing);
+        if (state.finalizeMode === 'lost-before-save') throw new TypeError('Finalization request did not reach the server');
         state.filed = true;
         state.beforeFinalizeResponse?.();
         if (state.finalizeMode === 'lost') throw new TypeError('Finalization response lost');
@@ -126,12 +133,16 @@ async function fixture(context: TestContext, pageCounts: { dock: number; book: n
       }
       case 'GET /api/v1/books/71':
         return state.filed ? Response.json(state.book) : new Response(null, { status: 404 });
+      case 'GET /api/v1/books/72':
+        assert(state.secondMatch);
+        return Response.json({ ...state.book, id: 72 });
       case 'PATCH /api/v1/books/71/metadata': {
         const body = JSON.parse(String(init.body));
         state.writes.push(['post', body]);
         const journal = await readExecutionJournal(journalPath);
-        assert.equal(journal.dockCheckpoints.get('50')?.finalization?.result?.results[0]?.bookId, bookId);
-        assert(journal.dockCheckpoints.get('50')?.post);
+        const checkpoint = journal.dockCheckpoints.get('50');
+        assert(checkpoint?.finalization?.result?.results[0]?.bookId === bookId || checkpoint?.recovered?.bookId === String(bookId));
+        assert(checkpoint?.post);
         if (state.rejectPost) return new Response(null, { status: 403 });
         state.book.customMetadata.push({ fieldId: 17, key: 'discipline', type: 'text', value: body.customMetadata[0].value });
         if (state.losePost) throw new TypeError('Book patch response lost after saving');
@@ -165,7 +176,7 @@ test('import dry-run checks BookOrbit preview and execute preserves the unit and
   const preview = await dryRun();
   assert.equal(preview.summary.ready, 1);
   assert.deepEqual(preview.items[0]?.importChecks, {
-    autoFinalize: false, autoJoin: true, keepOriginal: true, importFormats: 'all', preview: 'ready',
+    autoFinalize: false, autoJoin: true, keepOriginal: true, importFormats: 'all', preview: 'ready', previewName,
   });
   assert.deepEqual(state.writes, []);
   const report = await execute();
@@ -242,15 +253,47 @@ test('resume retries an explicitly refused post-import write after confirming th
   assert.deepEqual(state.writes.map(([step]) => step), ['stage', 'finalize', 'post', 'post']);
 });
 
-test('lost finalization response stops even when the Dock entry vanished', async (context) => {
-  const { state, execute, verify } = await fixture(context);
+test('resume reconciles finalization after a process was stopped before saving its response', async (context) => {
+  const { state, execute, verify, journalPath } = await fixture(context);
   state.finalizeMode = 'lost';
   assert.equal((await execute()).summary.uncertain, 1);
+  const lines = (await readFile(journalPath, 'utf8')).trimEnd().split('\n');
+  assert.equal(JSON.parse(lines.pop() ?? 'null')?.type, 'dock-finalize-response');
+  await writeFile(journalPath, lines.join('\n') + '\n');
   assert.equal((await verify()).summary.uncertain, 1);
   const resumed = await execute(true);
-  assert.equal(resumed.summary.uncertain, 1);
-  assert.equal(resumed.requestAttempts, 0);
-  assert.deepEqual(state.writes.map(([step]) => step), ['stage', 'finalize']);
+  assert.equal(resumed.summary.verified, 1);
+  assert.equal(resumed.requestAttempts, 1);
+  assert.equal(resumed.items[0]?.recoveredFinalization, true);
+  assert.deepEqual(state.writes.map(([step]) => step), ['stage', 'finalize', 'post']);
+  const stored = await readExecutionJournal(journalPath);
+  assert.equal(stored.dockCheckpoints.get('50')?.recovered?.bookId, String(bookId));
+  assert.equal((await verify()).summary.verified, 1);
+  assert.equal((await execute(true)).requestAttempts, 0);
+});
+
+test('resume never repeats finalization when its result cannot be established', async (context) => {
+  for (const [label, changeState] of [
+    ['missing preview path', (state) => { state.previewName = undefined; }],
+    ['source still in Dock', (state) => { state.finalizeMode = 'lost-before-save'; }],
+    ['different primary path', (state) => { state.book.files[0]!.absolutePath += '.other'; }],
+    ['different file sizes', (state) => { state.book.files[0]!.sizeBytes++; }],
+    ['existing book ID', (state) => { state.existingBook = true; }],
+    ['two matching books', (state) => { state.secondMatch = true; }],
+    ['different title', (state) => { state.book.title = 'Unrelated book'; }],
+    ['book files are reported missing', (state) => { state.book.status = 'missing'; }],
+  ] satisfies [string, (state: Awaited<ReturnType<typeof fixture>>['state']) => void][]) {
+    await context.test(label, async (subtest) => {
+      const { state, execute } = await fixture(subtest);
+      state.finalizeMode = 'lost';
+      changeState(state);
+      assert.equal((await execute()).summary.uncertain, 1);
+      const resumed = await execute(true);
+      assert.equal(resumed.summary.uncertain, 1);
+      assert.equal(resumed.requestAttempts, 0);
+      assert.deepEqual(state.writes.map(([step]) => step), ['stage', 'finalize']);
+    });
+  }
 });
 
 test('HTTP 202 requires a terminal outcome and never authorizes a second import', async (context) => {
