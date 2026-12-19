@@ -63,6 +63,14 @@ export class DuplicateIndex {
     }
   }
 
+  merge(index: DuplicateIndex): void {
+    for (const [signal, candidates] of index.#groups) {
+      const group = this.#groups.get(signal) ?? new Map<string, ReturnType<typeof summary>>();
+      for (const [reference, candidate] of candidates) group.set(reference, candidate);
+      this.#groups.set(signal, group);
+    }
+  }
+
   matches(candidate: Candidate) {
     const matches = [];
     for (const signal of keys(candidate.metadata)) {

@@ -8,7 +8,7 @@ import { importFilesMatch, plannedImportPath, recoverImport } from './import-rec
 import { prepareNormalization, sameBookFiles, verifyNormalization } from './normalization.ts';
 import type { Change, Plan, PlanIssue } from './plan.ts';
 import { compareChange, taxonomyLockFields } from './plan.ts';
-import { dryRun, resolveCustomField } from './preflight.ts';
+import { preflightImport, resolveCustomField } from './preflight.ts';
 import { canonicalJson, fingerprint, snapshotSchema } from './records.ts';
 import type { CatalogRecord, Metadata } from './records.ts';
 
@@ -209,7 +209,7 @@ export async function executeImport(
   const canRecover = execution.resume && !!checkpoint?.finalizing;
   try {
     if (!checkpoint) {
-      const preflight = await dryRun(bookOrbit, { ...plan, items: [item] }, snapshot);
+      const { report: preflight } = await preflightImport(bookOrbit, plan, item, snapshot);
       const [candidate] = preflight.items;
       const target = candidate?.target;
       if (!preflight.ok || candidate?.status !== 'ready' || !target?.folderId) {
@@ -248,41 +248,41 @@ export async function executeImport(
     }
     if (!checkpoint) throw new Error('Missing persisted Dock stage intent');
     const { stage } = checkpoint;
-    if (!checkpoint.staged) {
-      const current = await bookOrbit.readDockSource(dockId);
-      if (!isStaged(stage, current)) return {
-        status: 'uncertain', httpStatus: checkpoint.stageResponse?.httpStatus,
-        issues: [{ field: 'source', message: 'Dock metadata and target could not be reconciled with the write intent' }],
-      };
-      await execution.record({ ...event(), type: 'dock-staged', fingerprint: current.record.source.fingerprint });
-    }
     if (!checkpoint.finalizing) {
-      if (execution.signal?.aborted) return stopped;
+      if (checkpoint.staged && execution.signal?.aborted) return stopped;
       const current = await bookOrbit.readDockSource(dockId);
-      if (current.record.source.fingerprint !== checkpoint.staged?.fingerprint || !isStaged(stage, current)) {
+      const stagedFingerprint = current.record.source.fingerprint;
+      if (!checkpoint.staged) {
+        if (!isStaged(stage, current)) return {
+          status: 'uncertain', httpStatus: checkpoint.stageResponse?.httpStatus,
+          issues: [{ field: 'source', message: 'Dock metadata and target could not be reconciled with the write intent' }],
+        };
+        await execution.record({ ...event(), type: 'dock-staged', fingerprint: stagedFingerprint });
+      } else if (stagedFingerprint !== checkpoint.staged.fingerprint || !isStaged(stage, current)) {
         return { status: 'conflict', issues: [{ field: 'source', message: 'The staged Dock item changed before finalization' }] };
       }
+      if (execution.signal?.aborted) return stopped;
       const stagedItem = { ...item, source: { ...current.record.source, kind: 'dock' as const } };
-      const preflight = await dryRun(bookOrbit, { ...plan, items: [stagedItem] }, { ...snapshot, records: [current.record] });
+      const { report: preflight, existingBookIds } = await preflightImport(
+        bookOrbit, plan, stagedItem, { ...snapshot, records: [current.record] }, stage.target.libraryId,
+      );
       const candidate = preflight.items[0];
       if (!preflight.ok || candidate?.status !== 'ready') {
         return { status: 'conflict', issues: candidate?.issues ?? preflight.issues };
       }
-      const existing = new Set<number>();
-      for await (const card of bookOrbit.bookCards(stage.target.libraryId)) existing.add(card.id);
       const latest = await bookOrbit.readDockSource(dockId);
-      if (latest.record.source.fingerprint !== checkpoint.staged.fingerprint || !isStaged(stage, latest)) {
+      if (latest.record.source.fingerprint !== stagedFingerprint || !isStaged(stage, latest)) {
         return { status: 'conflict', issues: [{ field: 'source', message: 'Dock source changed before finalization' }] };
       }
       if (execution.signal?.aborted) return stopped;
       const primaryPath = plannedImportPath(candidate.target?.folderPath, candidate.importChecks?.previewName);
-      const recovery = primaryPath ? { existingBookIds: [...existing].map(String), primaryPath } : undefined;
+      const recovery = primaryPath ? { existingBookIds: [...existingBookIds].map(String), primaryPath } : undefined;
       bookOrbit.client.assertCredentialFree(recovery);
       await execution.record({ ...event(), type: 'dock-finalize-requested', recovery });
       execution.requestStarted();
       try {
         const answer = await bookOrbit.client.finalizeDockFile(dockId, stage.target);
-        const existingTarget = answer.result?.results.some(({ bookId }) => bookId != null && existing.has(bookId));
+        const existingTarget = answer.result?.results.some(({ bookId }) => bookId != null && existingBookIds.has(bookId));
         await execution.record({ ...event(), type: 'dock-finalize-response', ...answer, existingTarget });
       } catch (error) {
         if (!(error instanceof ApiError)) throw error;

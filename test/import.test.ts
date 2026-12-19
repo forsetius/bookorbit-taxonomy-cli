@@ -41,7 +41,7 @@ async function fixture(context: TestContext, pageCounts: { dock: number; book: n
   const state = {
     dock: {
       id: dockId, status: 'ready', updatedAt: '2026-12-19T10:00:00.000Z',
-      fileName: 'Expedition.epub', format: 'epub', fileSize: 41, targetLibraryId: null, targetFolderId: null,
+      fileName: 'Expedition.epub', format: 'epub', fileSize: 41, targetLibraryId: null, targetFolderId: null as number | null,
       embeddedMetadata: bookMetadata, fetchedMetadata: { pageCount: pageCounts.dock, coverUrl: 'https://covers.example/report.jpg' },
       selectedMetadata: selection, unitFiles: files, dockId: null,
     },
@@ -63,6 +63,7 @@ async function fixture(context: TestContext, pageCounts: { dock: number; book: n
     previewJoin: false,
     previewName: previewName as string | undefined,
     existingBook: false,
+    duplicateBook: false,
     secondMatch: false,
     filed: false,
     importFormats: 'all',
@@ -70,6 +71,7 @@ async function fixture(context: TestContext, pageCounts: { dock: number; book: n
     losePost: false,
     rejectPost: false,
     finalizeMode: 'success' as 'success' | 'lost' | 'accepted' | 'partial' | 'lost-before-save',
+    afterStagedPreview: undefined as (() => void) | undefined,
     beforeFinalizeResponse: undefined as (() => void) | undefined,
     writes: [] as [string, unknown][],
     calls: [] as string[],
@@ -99,16 +101,21 @@ async function fixture(context: TestContext, pageCounts: { dock: number; book: n
       case 'GET /api/v1/book-dock/files/50':
         return state.filed ? new Response(null, { status: 404 }) : Response.json(state.dock);
       case 'POST /api/v1/libraries/8/books': {
-        const items = state.filed || state.existingBook ? [{ id: bookId, title: 'Existing card', status: 'present' }] : [];
+        const items: { id: number; title: string; status: string; authors?: string[] }[] = [];
+        if (state.filed || state.existingBook) items.push({ id: bookId, title: 'Existing card', status: 'present' });
         if (state.filed && state.secondMatch) items.push({ id: 72, title: state.book.title, status: 'present' });
+        if (state.duplicateBook) items.push({ id: 73, title: bookMetadata.title, authors: bookMetadata.authors, status: 'present' });
         return Response.json({ items, total: items.length, page: 0, size: 200 });
       }
-      case 'POST /api/v1/book-dock/finalize/preview':
+      case 'POST /api/v1/book-dock/finalize/preview': {
         assert.deepEqual(JSON.parse(String(init.body)), expectedFinalize);
-        return Response.json({
+        const response = Response.json({
           total: 1, ready: 1, items: [{ fileId: dockId, status: 'ready', libraryId: 8, newName: state.previewName,
             ...(state.previewJoin && { joinsBook: { bookId } }) }],
         });
+        if (state.dock.targetFolderId != null) state.afterStagedPreview?.();
+        return response;
+      }
       case 'PATCH /api/v1/book-dock/files/50': {
         const body = JSON.parse(String(init.body));
         state.writes.push(['stage', body]);
@@ -182,7 +189,10 @@ test('import dry-run checks BookOrbit preview and execute preserves the unit and
     autoFinalize: false, autoJoin: true, keepOriginal: true, importFormats: 'all', preview: 'ready', previewName,
   });
   assert.deepEqual(state.writes, []);
+  state.calls.length = 0;
   const report = await execute();
+  assert.equal(state.calls.length, 27);
+  assert.equal(state.calls.filter((call) => call === 'POST /api/v1/libraries/8/books').length, 2);
   assert.equal(report.summary.verified, 1);
   assert.equal(report.requestAttempts, 3);
   assert.equal(report.items[0]?.bookId, String(bookId));
@@ -192,6 +202,10 @@ test('import dry-run checks BookOrbit preview and execute preserves the unit and
   ]);
   const saved = await readFile(journalPath, 'utf8');
   assert(!saved.includes(apiKey));
+  const { dockCheckpoints } = await readExecutionJournal(journalPath);
+  assert.deepEqual(dockCheckpoints.get(String(dockId))?.finalizing?.recovery, {
+    existingBookIds: [], primaryPath: `/books/nonfiction/${previewName}`,
+  });
   state.calls.length = 0;
   assert.equal((await verify()).summary.verified, 1);
   assert(state.calls.every((call) => call.startsWith('GET ')));
@@ -345,10 +359,35 @@ test('format reduction blocks finalization before Dock metadata changes', async 
   assert.deepEqual(state.writes, []);
 });
 
-test('an existing book ID in a finalization response blocks post-import edits', async (context) => {
+test('import blocks catalogue duplicates before staging and when they appear after the staged preview', async (context) => {
+  for (const lateDuplicate of [false, true]) {
+    await context.test(lateDuplicate ? 'after staged preview' : 'before staging', async (subtest) => {
+      const { state, execute } = await fixture(subtest);
+      if (lateDuplicate) state.afterStagedPreview = () => { state.duplicateBook = true; };
+      else state.duplicateBook = true;
+      const result = await execute();
+      assert.equal(result.summary.conflict, 1);
+      assert(result.items[0]?.issues?.some(({ message }) => message.includes('Potential duplicate')));
+      assert.deepEqual(state.writes.map(([step]) => step), lateDuplicate ? ['stage'] : []);
+    });
+  }
+});
+
+test('import rechecks the staged Dock details after the final preview', async (context) => {
   const { state, execute } = await fixture(context);
-  state.existingBook = true;
+  state.afterStagedPreview = () => { state.dock.targetFolderId = 99; };
+  const result = await execute();
+  assert.equal(result.summary.conflict, 1);
+  assert(result.items[0]?.issues?.some(({ message }) => message.includes('Dock source changed before finalization')));
+  assert.deepEqual(state.writes.map(([step]) => step), ['stage']);
+});
+
+test('an existing book ID in a finalization response blocks post-import edits', async (context) => {
+  const { state, execute, journalPath } = await fixture(context);
+  state.afterStagedPreview = () => { state.existingBook = true; };
   assert.equal((await execute()).summary.uncertain, 1);
+  const { dockCheckpoints } = await readExecutionJournal(journalPath);
+  assert.deepEqual(dockCheckpoints.get(String(dockId))?.finalizing?.recovery?.existingBookIds, [String(bookId)]);
   assert.equal((await execute(true)).requestAttempts, 0);
   assert.deepEqual(state.writes.map(([step]) => step), ['stage', 'finalize']);
 });

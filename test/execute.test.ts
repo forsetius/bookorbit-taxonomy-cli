@@ -5,6 +5,7 @@ import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ApiClient } from '../src/api-client.ts';
 import { BookOrbit } from '../src/bookorbit.ts';
 import { executePlan } from '../src/execute.ts';
@@ -44,6 +45,7 @@ async function fixture(context: TestContext, ids = [40], lockedFields: string[] 
   const journalPath = join(directory, 'plan.json.journal.jsonl');
   const state = {
     library: { ...initialLibrary }, outcome: 'success' as MockOutcome, beforePatch: undefined as (() => Promise<void>) | undefined,
+    beforeBookRead: undefined as ((id: number) => Promise<void>) | undefined,
   };
   context.mock.method(globalThis, 'fetch', async (input: URL, init: RequestInit) => {
     const url = new URL(input);
@@ -65,7 +67,10 @@ async function fixture(context: TestContext, ids = [40], lockedFields: string[] 
     const id = Number(match?.[1]);
     const book = books.get(id);
     assert(book, `Unexpected endpoint: ${url.pathname}`);
-    if (init.method === 'GET') return Response.json(book);
+    if (init.method === 'GET') {
+      await state.beforeBookRead?.(id);
+      return Response.json(book);
+    }
     assert.equal(init.method, 'PATCH');
     const body = JSON.parse(String(init.body));
     const withLocks = match?.[2] === '/metadata-and-locks';
@@ -331,6 +336,40 @@ test('verification uses live reads, leaves journal bytes intact and reports unex
   assert(drift.items[0]?.issues?.some(({ field }) => field === 'metadata.tags'));
   assert.equal(calls.length, 1);
   assert.equal(await readFile(journalPath, 'utf8'), torn);
+});
+
+test('verification keeps plan order with four concurrent reads and execution writes one book at a time', async (context) => {
+  const ids = [46, 42, 44, 43, 40, 45, 41];
+  const { api, sourceSnapshot, plan, calls, journalPath, state } = await fixture(context, ids);
+  let activeWrites = 0;
+  let peakWrites = 0;
+  state.beforePatch = async () => {
+    peakWrites = Math.max(peakWrites, ++activeWrites);
+    await delay(1);
+    activeWrites--;
+  };
+  const run = await executePlan(api, plan, sourceSnapshot, { journalPath, resume: false });
+  assert.equal(run.summary.verified, ids.length);
+  assert.equal(peakWrites, 1);
+  assert.deepEqual(calls.map(({ id }) => id), ids);
+
+  let activeReads = 0;
+  let peakReads = 0;
+  const completed: number[] = [];
+  state.beforeBookRead = async (id) => {
+    peakReads = Math.max(peakReads, ++activeReads);
+    await delay(id === ids[0] ? 30 : 1);
+    completed.push(id);
+    activeReads--;
+  };
+  const originalJournal = await readFile(journalPath, 'utf8');
+  const report = await verifyRun(api, await readExecutionJournal(journalPath), plan, sourceSnapshot);
+  assert.equal(peakReads, 4);
+  assert.notEqual(completed[0], ids[0]);
+  assert.deepEqual(report.items.map(({ source }) => source.id), ids.map(String));
+  assert.equal(report.summary.verified, ids.length);
+  assert.equal(calls.length, ids.length);
+  assert.equal(await readFile(journalPath, 'utf8'), originalJournal);
 });
 
 test('execution and verification report approved and review-required records per library with their rationale', async (context) => {

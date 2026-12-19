@@ -4,6 +4,7 @@ import { verifyImport } from './import.ts';
 import { assertDockJournalSources } from './import-checkpoints.ts';
 import type { WriteCheckpoint, readExecutionJournal } from './journal.ts';
 import { sameBookFiles, sameMetadataLocks, verifyNormalization } from './normalization.ts';
+import { readInOrder } from './parallel-reads.ts';
 import { compareChange, needsReview, plannedMetadataLocks, sourcesInSnapshot } from './plan.ts';
 import type { Normalization, Plan, PlanIssue } from './plan.ts';
 import { fingerprint, recordFingerprint, snapshotSchema } from './records.ts';
@@ -149,25 +150,22 @@ export async function verifyRun(
   assertJournalSources(plan, journal.checkpoints);
   assertDockJournalSources(plan, journal.dockCheckpoints, snapshot);
 
-  const items: VerifiedItem[] = [];
   const records = new Map(snapshot.records.filter(({ source }) => source.kind === 'book').map((record) => [record.source.id, record]));
-  for (const item of plan.items) {
+  const items = await readInOrder(plan.items, async (item): Promise<VerifiedItem> => {
     const base = {
       source: item.source, decision: item.decision, reason: item.reason, evidence: item.evidence, uncertainty: item.uncertainty,
       destination: item.decision === 'import' || item.decision === 'normalize' ? item.destination : undefined,
     };
-    if (item.decision === 'skip') { items.push({ ...base, status: 'skipped' }); continue; }
-    if (needsReview(item)) { items.push({ ...base, status: 'review-required' }); continue; }
+    if (item.decision === 'skip') return { ...base, status: 'skipped' };
+    if (item.decision === 'review' || needsReview(item)) return { ...base, status: 'review-required' };
     if (item.decision === 'import') {
       const observed = await verifyImport(bookOrbit, item, journal.dockCheckpoints.get(item.source.id));
-      items.push({ ...base, destination: item.destination, ...observed });
-      continue;
+      return { ...base, destination: item.destination, ...observed };
     }
-    if (item.decision !== 'normalize') continue;
     const baseline = records.get(item.source.id);
     if (!baseline) throw new Error('The run snapshot is missing a source book');
-    items.push(await verifyBook(bookOrbit, item, baseline, journal.checkpoints.get(item.source.id)));
-  }
+    return verifyBook(bookOrbit, item, baseline, journal.checkpoints.get(item.source.id));
+  });
 
   const counts: Record<Status, number> = {
     verified: 0, unchanged: 0, skipped: 0, 'review-required': 0, pending: 0, conflict: 0, failed: 0, uncertain: 0,
