@@ -104,6 +104,17 @@ Katalog przekazany w `--run` musi mieć jeden dziennik. Gdy zawiera kilka przebi
 
 Wynikiem pozycji może być m.in. `verified`, `unchanged`, `pending`, `conflict`, `failed` lub `uncertain`. Pozycje `pending`, konflikty, błędy i niejednoznaczne wyniki dają kod wyjścia 1. Raport przy weryfikacji przerwanego przebiegu sygnalizuje niekompletną końcówkę dziennika.
 
+## Dołączenie formatu z Docka do istniejącej książki
+
+Zapisz `inventory` z oboma rekordami i wskaż ID pozycji w Docku oraz ID książki docelowej. Podgląd sprawdza aktualność obu rekordów, wspólne wydanie, dostępność nowego formatu, kolizje plików towarzyszących i dokładny cel podany przez BookOrbit. Gdy ISBN nie rozstrzyga wydania, dodaj `--edition-evidence TEXT`, np. wynik porównania stron tytułowych i metryk wydawniczych. Polecenie nie scala rekordów automatycznie.
+
+```bash
+node dist/cli.js attach --snapshot runs/001/inventory.json --dock 50 --book 100 --dry-run
+node dist/cli.js attach --snapshot runs/001/inventory.json --dock 50 --book 100 --execute
+```
+
+Wykonanie korzysta z funkcji BookOrbit do dodania formatu do wskazanego rekordu. Przy `--execute --resume` CLI odczytuje Dock i docelową książkę, porównuje istniejące oraz nowe pliki i metadane. Dziennik wskazuje, czy finalizacja została wysłana. Po wysłaniu wznowienie nie wysyła jej ponownie.
+
 ## Format planu
 
 Skopiuj `snapshotId` i cały obiekt `source` z eksportu. Każde źródło może wystąpić w planie raz. Fingerprint to SHA-256 z metadanych i listy plików raportowanych przez API.

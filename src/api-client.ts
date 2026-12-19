@@ -87,8 +87,8 @@ export class ApiClient {
     return response.status;
   }
 
-  async previewDockImport(recordId: string, target: DockTarget) {
-    const response = await this.#send('POST', `${dockFinalizePath}/preview`, this.#dockSelection(recordId, target));
+  async previewDockImport(recordId: string, target: DockTarget, joinBookId?: string) {
+    const response = await this.#send('POST', `${dockFinalizePath}/preview`, this.#dockSelection(recordId, target, joinBookId));
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       throw new ApiError('http', 'Dock finalization preview', response.status);
@@ -100,13 +100,14 @@ export class ApiClient {
       items: z.array(z.object({
         fileId: z.int().positive(), status: z.string(), libraryId: z.int().positive().nullish(),
         newName: z.string().nullish(),
-        existingBookId: z.int().positive().nullish(), suggestedJoinBook: z.unknown().optional(), joinsBook: z.unknown().optional(),
+        existingBookId: z.int().positive().nullish(), suggestedJoinBook: z.unknown().optional(),
+        joinsBook: z.object({ bookId: z.int().positive() }).nullish(),
       })),
     }));
   }
 
-  async finalizeDockFile(recordId: string, target: DockTarget) {
-    const response = await this.#send('POST', dockFinalizePath, this.#dockSelection(recordId, target), Math.max(this.#timeout, 120_000));
+  async finalizeDockFile(recordId: string, target: DockTarget, joinBookId?: string) {
+    const response = await this.#send('POST', dockFinalizePath, this.#dockSelection(recordId, target, joinBookId), Math.max(this.#timeout, 120_000));
     if (response.status === 202) {
       const body = await this.#responseJson(response, 'Dock finalization', z.object({ jobId: dockJobIdSchema.optional() }))
         .catch(() => undefined);
@@ -122,9 +123,10 @@ export class ApiClient {
     };
   }
 
-  #dockSelection(recordId: string, target: DockTarget) {
+  #dockSelection(recordId: string, target: DockTarget, joinBookId?: string) {
     const fileId = Number(recordIdSchema.parse(recordId));
-    return { fileIds: [fileId], overrides: [{ fileId, libraryId: target.libraryId, folderId: target.folderId }] };
+    const joinBook = joinBookId === undefined ? undefined : { bookId: Number(recordIdSchema.parse(joinBookId)) };
+    return { fileIds: [fileId], overrides: [{ fileId, libraryId: target.libraryId, folderId: target.folderId, joinBook }] };
   }
 
   async #responseJson<Schema extends z.ZodType>(response: Response, route: string, schema: Schema): Promise<z.output<Schema>> {

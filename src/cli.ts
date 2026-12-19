@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
 import { ApiClient } from './api-client.ts';
+import { attachFormat } from './attach.ts';
 import { BookOrbit } from './bookorbit.ts';
 import { loadConfig } from './config.ts';
 import { discover, mapLibraries } from './discovery.ts';
@@ -15,7 +16,7 @@ import { jsonDocument, writeJson } from './json-output.ts';
 import { inspectOpf } from './opf.ts';
 import { sourcesInSnapshot, validatePlan } from './plan.ts';
 import { dryRun } from './preflight.ts';
-import { libraryKeySchema, snapshotHeaderSchema, snapshotSchema } from './records.ts';
+import { libraryKeySchema, recordIdSchema, snapshotHeaderSchema, snapshotSchema } from './records.ts';
 import { verifyRun } from './verify.ts';
 
 const help = `BookOrbit Taxonomy CLI
@@ -32,6 +33,8 @@ Usage:
   bookorbit-taxonomy verify --run DIR|JOURNAL [--snapshot FILE] [--output FILE]
   bookorbit-taxonomy manifest --root DIR [--compare FILE] [--output FILE]
   bookorbit-taxonomy opf --file FILE [--file FILE] [--output FILE]
+  bookorbit-taxonomy attach --snapshot FILE --dock ID --book ID [--edition-evidence TEXT]
+    [--dry-run | --execute [--resume]] [--output FILE]
 
 Configuration: BOOKORBIT_BASE_URL and BOOKORBIT_API_KEY from the environment or .env.
 JSON goes to stdout unless --output FILE is used. Status summaries go to stderr.
@@ -53,6 +56,9 @@ const options = {
   root: { type: 'string' },
   compare: { type: 'string' },
   file: { type: 'string', multiple: true },
+  dock: { type: 'string' },
+  book: { type: 'string' },
+  'edition-evidence': { type: 'string' },
 } as const;
 
 function api() {
@@ -125,6 +131,7 @@ async function main(args: string[]) {
     doctor: [], inventory: [], export: ['library'], audit: [],
     validate: ['plan', 'snapshot'], apply: ['plan', 'snapshot', 'dry-run', 'execute', 'resume', 'limit'],
     verify: ['run', 'snapshot'], manifest: ['root', 'compare'], opf: ['file'],
+    attach: ['snapshot', 'dock', 'book', 'edition-evidence', 'dry-run', 'execute', 'resume'],
   };
   if (!Object.hasOwn(allowed, command)) usageError(`Unknown command: ${command}`);
   const permitted = allowed[command] ?? [];
@@ -144,6 +151,22 @@ async function main(args: string[]) {
   await checkOutputPath(values.output, [values.plan, values.snapshot, journalPath, journalPath && `${journalPath}.lock`]);
 
   const output = (value: unknown) => writeJson(jsonDocument(value), values.output);
+  if (command === 'attach') {
+    const dock = recordIdSchema.safeParse(values.dock);
+    const book = recordIdSchema.safeParse(values.book);
+    if (!values.snapshot || !dock.success || !book.success) usageError('--snapshot FILE, --dock ID and --book ID are required');
+    const snapshotPath = await realpath(values.snapshot);
+    const attachmentJournal = `${snapshotPath}.attach-${dock.data}-${book.data}.jsonl`;
+    await checkOutputPath(values.output, [snapshotPath, attachmentJournal, `${attachmentJournal}.lock`]);
+    const report = await attachFormat(api(), await readJson(snapshotPath), {
+      dockId: dock.data, bookId: book.data, evidence: values['edition-evidence'],
+      journalPath: values.execute ? attachmentJournal : undefined, resume: values.resume ?? false,
+    });
+    await output(report);
+    if (!report.ok) process.exitCode = 1;
+    process.stderr.write(`Attach: ${report.status}.\n`);
+    return;
+  }
   if (command === 'opf') {
     if (!values.file?.length) usageError('--file FILE is required');
     await checkOutputPath(values.output, values.file);

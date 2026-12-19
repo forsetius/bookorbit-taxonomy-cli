@@ -14,6 +14,7 @@ const stage = event.extend({
   target: z.strictObject({ libraryId: databaseId, folderId: databaseId }),
   selectedFingerprint: fingerprintSchema,
   unchangedLayersFingerprint: fingerprintSchema,
+  joinTarget: recordSchema.optional(),
 });
 const staged = event.extend({ type: z.literal('dock-staged'), fingerprint: fingerprintSchema });
 const stageResponse = event.extend({ type: z.literal('dock-stage-response'), httpStatus });
@@ -68,23 +69,32 @@ export function finalizedBookId(checkpoint: DockCheckpoint | undefined) {
   if (checkpoint?.recovered) return checkpoint.recovered.bookId;
   const { httpStatus, result, dockId, existingTarget } = checkpoint?.finalization ?? {};
   const entry = result?.results[0];
+  const joinBookId = checkpoint?.stage.joinTarget?.source.id;
   if (httpStatus !== undefined && httpStatus >= 200 && httpStatus < 300 && httpStatus !== 202 &&
       result?.total === 1 && result.succeeded === 1 && result.failed === 0 && result.results.length === 1 &&
       entry?.fileId === Number(dockId) && entry.success && entry.bookId != null &&
-      !entry.isDuplicate && entry.existingBookId == null && !existingTarget) return String(entry.bookId);
+      !entry.isDuplicate && (joinBookId === undefined
+        ? entry.existingBookId == null && !existingTarget
+        : String(entry.bookId) === joinBookId && (entry.existingBookId == null || String(entry.existingBookId) === joinBookId))) {
+    return String(entry.bookId);
+  }
   return undefined;
 }
 
-export function finalizationRecovery(checkpoint: DockCheckpoint | undefined) {
+export function mayHaveFinalized(checkpoint: DockCheckpoint | undefined) {
   const recorded = checkpoint?.finalization;
-  if (checkpoint?.recovered || recorded?.result || recorded?.existingTarget || recorded?.httpStatus === 202 ||
-      (recorded?.httpStatus !== undefined && recorded.httpStatus >= 300 && recorded.httpStatus < 500)) return undefined;
-  return checkpoint?.finalizing?.recovery;
+  return !!checkpoint?.finalizing && !checkpoint.recovered && !recorded?.result && !recorded?.existingTarget &&
+    recorded?.httpStatus !== 202 && (recorded?.httpStatus === undefined || recorded.httpStatus < 300 || recorded.httpStatus >= 500);
+}
+
+export function finalizationRecovery(checkpoint: DockCheckpoint | undefined) {
+  return mayHaveFinalized(checkpoint) ? checkpoint?.finalizing?.recovery : undefined;
 }
 
 export function applyDockEvent(checkpoints: Map<string, DockCheckpoint>, next: DockEvent) {
   const prior = checkpoints.get(next.dockId);
   if (next.type === 'dock-stage-requested' && !prior &&
+      (!next.joinTarget || (next.joinTarget.source.kind === 'book' && next.joinTarget.libraryId === next.target.libraryId)) &&
       next.before.source.kind === 'dock' && next.before.source.id === next.dockId) {
     checkpoints.set(next.dockId, { stage: next });
     return;
@@ -97,7 +107,10 @@ export function applyDockEvent(checkpoints: Map<string, DockCheckpoint>, next: D
   else if (next.type === 'dock-finalize-response' && prior.finalizing && !prior.finalization && !prior.recovered) prior.finalization = next;
   else if (next.type === 'dock-finalize-reconciled') {
     const recovery = finalizationRecovery(prior);
-    if (!recovery || recovery.existingBookIds.includes(next.bookId)) throw new Error('Invalid Dock recovery in journal');
+    const matchedJoin = prior.stage.joinTarget?.source.id === next.bookId && mayHaveFinalized(prior);
+    if (prior.recovered || (!matchedJoin && (!recovery || recovery.existingBookIds.includes(next.bookId)))) {
+      throw new Error('Invalid Dock recovery in journal');
+    }
     prior.recovered = next;
   }
   else if (next.type === 'dock-post-requested' && bookId && Object.keys(next.patch).length &&
@@ -130,7 +143,7 @@ export function assertDockJournalSources(
   for (const [dockId, { stage }] of checkpoints) {
     const item = approved.get(dockId);
     const target = snapshot.libraryMappings.find((mapping) => mapping.key === item?.destination);
-    if (!item || target?.library?.id !== stage.target.libraryId || target?.folderId !== stage.target.folderId) {
+    if (stage.joinTarget || !item || target?.library?.id !== stage.target.libraryId || target?.folderId !== stage.target.folderId) {
       throw new Error('Journal contains a Dock write outside the approved plan');
     }
     // The list-only duplicate hint can be absent on detail reads.
