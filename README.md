@@ -125,6 +125,18 @@ Skopiuj `snapshotId` i cały obiekt `source` z eksportu. Każde źródło może 
 
 [Przykładowy plan importu do dry-run](examples/plan.json) · [Syntetyczny snapshot Docka](examples/dock.json) · [Schemat JSON planu](docs/plan.schema.json) · [Kontrakt API](docs/bookorbit-api.md)
 
+## Porównanie kopii plików
+
+Użyj `manifest` dla dwóch jawnie wskazanych katalogów, gdy masz dostęp do plików źródłowych i docelowych. Mogą to być lokalne kopie przygotowane do audytu. Polecenie nie wymaga klucza ani połączenia z BookOrbit.
+
+```bash
+node dist/cli.js manifest --root /path/to/source --output runs/001/source-manifest.json
+node dist/cli.js manifest --root /path/to/destination --compare runs/001/source-manifest.json \
+  --output runs/001/destination-manifest.json
+```
+
+Raport porównuje zawartość według SHA-256 i rozmiaru. Uwzględnia zmianę ścieżek i liczbę identycznych kopii. Pominięte dowiązania i inne pliki specjalne oznaczają niepełny audyt. Zapisuj manifesty poza mierzonymi katalogami, żeby same raporty nie weszły do porównania.
+
 ## Wyniki i testy
 
 Polecenia zwracają JSON na standardowe wyjście albo do pliku po `--output`. Podsumowania trafiają na standardowe wyjście błędów. Eksport plikowy powstaje atomowo po zakończeniu odczytu. Zmiana liczby rekordów lub powtórzenie ID podczas stronicowania przerywa eksport. Snapshot jest zapisem odczytów wykonanych w pewnym przedziale czasu, bez blokowania zmian na serwerze.

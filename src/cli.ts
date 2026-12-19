@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFile, readdir, realpath, stat } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
 import { ApiClient } from './api-client.ts';
@@ -8,6 +8,7 @@ import { BookOrbit } from './bookorbit.ts';
 import { loadConfig } from './config.ts';
 import { discover, mapLibraries } from './discovery.ts';
 import { executePlan } from './execute.ts';
+import { collectFileManifest } from './file-manifest.ts';
 import { audit, snapshot } from './inventory.ts';
 import { executionJournalPath, readExecutionJournal } from './journal.ts';
 import { jsonDocument, writeJson } from './json-output.ts';
@@ -28,6 +29,7 @@ Usage:
   bookorbit-taxonomy apply --plan FILE [--snapshot FILE] [--dry-run] [--limit N] [--output FILE]
   bookorbit-taxonomy apply --plan FILE [--snapshot FILE] --execute [--resume] [--limit N] [--output FILE]
   bookorbit-taxonomy verify --run DIR|JOURNAL [--snapshot FILE] [--output FILE]
+  bookorbit-taxonomy manifest --root DIR [--compare FILE] [--output FILE]
 
 Configuration: BOOKORBIT_BASE_URL and BOOKORBIT_API_KEY from the environment or .env.
 JSON goes to stdout unless --output FILE is used. Status summaries go to stderr.
@@ -46,6 +48,8 @@ const options = {
   resume: { type: 'boolean' },
   limit: { type: 'string' },
   run: { type: 'string' },
+  root: { type: 'string' },
+  compare: { type: 'string' },
 } as const;
 
 function api() {
@@ -97,7 +101,7 @@ async function checkOutputPath(output: string | undefined, inputs: (string | und
   const resolvedInputs = await Promise.all(inputs.filter((input) => input !== undefined)
     .map((input) => realpath(input).catch(() => sameDirectoryPath(input))));
   if (resolvedInputs.includes(resolvedOutput)) {
-    usageError('Output must differ from the input plan, snapshot and execution journal');
+    usageError('Output must differ from the input paths');
   }
 }
 
@@ -117,7 +121,7 @@ async function main(args: string[]) {
   const allowed: Record<string, string[]> = {
     doctor: [], inventory: [], export: ['library'], audit: [],
     validate: ['plan', 'snapshot'], apply: ['plan', 'snapshot', 'dry-run', 'execute', 'resume', 'limit'],
-    verify: ['run', 'snapshot'],
+    verify: ['run', 'snapshot'], manifest: ['root', 'compare'],
   };
   if (!Object.hasOwn(allowed, command)) usageError(`Unknown command: ${command}`);
   const permitted = allowed[command] ?? [];
@@ -137,6 +141,25 @@ async function main(args: string[]) {
   await checkOutputPath(values.output, [values.plan, values.snapshot, journalPath, journalPath && `${journalPath}.lock`]);
 
   const output = (value: unknown) => writeJson(jsonDocument(value), values.output);
+  if (command === 'manifest') {
+    if (!values.root) usageError('--root DIR is required');
+    await checkOutputPath(values.output, [values.compare]);
+    const root = await realpath(values.root);
+    if (values.output && values.output !== '-') {
+      const paths = [resolve(values.output), await sameDirectoryPath(values.output)];
+      if (paths.some((path) => {
+        const fromRoot = relative(root, path);
+        return !isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`);
+      })) usageError('Write the manifest outside the directory being measured');
+    }
+    const baseline = values.compare ? await readJson(values.compare) : undefined;
+    const report = await collectFileManifest(root, baseline);
+    await output(report);
+    if (!report.ok) process.exitCode = 1;
+    process.stderr.write(`Manifest: ${report.files.length} files measured, ${report.skippedPaths.length} entries skipped.${report.comparison
+      ? ` ${report.comparison.missing.length} missing, ${report.comparison.extra.length} extra.\n` : '\n'}`);
+    return;
+  }
   if (command === 'verify') {
     if (!values.run) usageError('--run DIR|JOURNAL is required');
     const journal = await readExecutionJournal(await findJournal(values.run));
