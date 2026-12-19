@@ -13,6 +13,7 @@ import { collectFileManifest } from './file-manifest.ts';
 import { audit, snapshot } from './inventory.ts';
 import { executionJournalPath, readExecutionJournal } from './journal.ts';
 import { jsonDocument, writeJson } from './json-output.ts';
+import { previewMove } from './move-preview.ts';
 import { inspectOpf } from './opf.ts';
 import { sourcesInSnapshot, validatePlan } from './plan.ts';
 import { dryRun } from './preflight.ts';
@@ -35,6 +36,7 @@ Usage:
   bookorbit-taxonomy opf --file FILE [--file FILE] [--output FILE]
   bookorbit-taxonomy attach --snapshot FILE --dock ID --book ID [--edition-evidence TEXT]
     [--dry-run | --execute [--resume]] [--output FILE]
+  bookorbit-taxonomy move-preview --snapshot FILE --book ID --to KEY [--output FILE]
 
 Configuration: BOOKORBIT_BASE_URL and BOOKORBIT_API_KEY from the environment or .env.
 JSON goes to stdout unless --output FILE is used. Status summaries go to stderr.
@@ -59,6 +61,7 @@ const options = {
   dock: { type: 'string' },
   book: { type: 'string' },
   'edition-evidence': { type: 'string' },
+  to: { type: 'string' },
 } as const;
 
 function api() {
@@ -132,6 +135,7 @@ async function main(args: string[]) {
     validate: ['plan', 'snapshot'], apply: ['plan', 'snapshot', 'dry-run', 'execute', 'resume', 'limit'],
     verify: ['run', 'snapshot'], manifest: ['root', 'compare'], opf: ['file'],
     attach: ['snapshot', 'dock', 'book', 'edition-evidence', 'dry-run', 'execute', 'resume'],
+    'move-preview': ['snapshot', 'book', 'to'],
   };
   if (!Object.hasOwn(allowed, command)) usageError(`Unknown command: ${command}`);
   const permitted = allowed[command] ?? [];
@@ -151,6 +155,16 @@ async function main(args: string[]) {
   await checkOutputPath(values.output, [values.plan, values.snapshot, journalPath, journalPath && `${journalPath}.lock`]);
 
   const output = (value: unknown) => writeJson(jsonDocument(value), values.output);
+  if (command === 'move-preview') {
+    const book = recordIdSchema.safeParse(values.book);
+    const destination = libraryKeySchema.safeParse(values.to);
+    if (!values.snapshot || !book.success || !destination.success) usageError('--snapshot FILE, --book ID and --to KEY are required');
+    const report = await previewMove(api(), await readJson(values.snapshot), book.data, destination.data);
+    await output(report);
+    if (!report.ok) process.exitCode = 1;
+    process.stderr.write(`Move preview: ${report.status}.\n`);
+    return;
+  }
   if (command === 'attach') {
     const dock = recordIdSchema.safeParse(values.dock);
     const book = recordIdSchema.safeParse(values.book);

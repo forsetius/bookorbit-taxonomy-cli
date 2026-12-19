@@ -40,6 +40,31 @@ export const isExplicitWriteRejection = (status: number | undefined) =>
   status !== undefined && [400, 401, 403, 404, 405, 412, 415, 422, 429].includes(status);
 
 export interface DockTarget { libraryId: number; folderId: number }
+const movePreviewPath = '/api/v1/books/move/preview';
+const movePreviewSchema = z.object({
+  targetLibraryId: z.int().positive(),
+  targetFolderId: z.int().positive(),
+  totalSelected: z.int().nonnegative(),
+  readyCount: z.int().nonnegative(),
+  ready: z.array(z.object({
+    bookId: z.int().positive(), currentPath: z.string(), targetPath: z.string(), layoutChange: z.string().nullable(),
+  })),
+  alreadyInTargetCount: z.int().nonnegative(),
+  collisionCount: z.int().nonnegative(),
+  collisions: z.array(z.object({
+    bookId: z.int().positive(), kind: z.string(), existingBookId: z.int().positive().nullable(), targetPath: z.string(),
+  })),
+  ineligibleCount: z.int().nonnegative(),
+  ineligible: z.array(z.object({ bookId: z.int().positive(), reason: z.string() })),
+  warnings: z.object({
+    accessLosers: z.array(z.unknown()).transform((entries) => entries.length),
+    koboImpact: z.array(z.unknown()).transform((entries) => entries.length),
+    layout: z.object({ change: z.string(), bookCount: z.int().positive() }).nullable(),
+    formatMismatches: z.array(z.object({ bookId: z.int().positive(), format: z.string() })),
+    crossDevice: z.boolean(),
+  }),
+  requiresReview: z.boolean(),
+});
 
 export class ApiClient {
   readonly origin: string;
@@ -104,6 +129,19 @@ export class ApiClient {
         joinsBook: z.object({ bookId: z.int().positive() }).nullish(),
       })),
     }));
+  }
+
+  async previewBookMove(recordId: string, target: DockTarget) {
+    const response = await this.#send('POST', movePreviewPath, {
+      selection: { bookIds: [Number(recordIdSchema.parse(recordId))] },
+      targetLibraryId: target.libraryId,
+      targetFolderId: target.folderId,
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new ApiError('http', 'Book move preview', response.status);
+    }
+    return this.#responseJson(response, 'Book move preview', movePreviewSchema);
   }
 
   async finalizeDockFile(recordId: string, target: DockTarget, joinBookId?: string) {

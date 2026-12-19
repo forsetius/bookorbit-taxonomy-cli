@@ -6,8 +6,8 @@ import { finalizedBookId, mayHaveFinalized } from './import-checkpoints.ts';
 import { importFilesMatch } from './import-recovery.ts';
 import { withJournal } from './journal.ts';
 import { sameBookFiles, verifyNormalization } from './normalization.ts';
-import { canonicalJson, fingerprint, recordFingerprint, snapshotSchema } from './records.ts';
-import type { CatalogRecord, RecordKind } from './records.ts';
+import { canonicalJson, fingerprint, snapshotRecord, snapshotSchema } from './records.ts';
+import type { CatalogRecord } from './records.ts';
 
 interface AttachOptions {
   dockId: string;
@@ -15,15 +15,6 @@ interface AttachOptions {
   evidence?: string;
   journalPath?: string;
   resume: boolean;
-}
-
-function snapshotRecord(records: CatalogRecord[], kind: RecordKind, recordId: string) {
-  const matches = records.filter(({ source }) => source.kind === kind && source.id === recordId);
-  const [record] = matches;
-  if (!record || matches.length !== 1) throw new Error(`The snapshot must contain exactly one ${kind} record #${recordId}`);
-  const { source, ...fields } = record;
-  if (recordFingerprint({ kind, id: recordId }, fields) !== source.fingerprint) throw new Error('The saved snapshot record changed');
-  return record;
 }
 
 function containingFolder(library: Library, path: string | null | undefined) {

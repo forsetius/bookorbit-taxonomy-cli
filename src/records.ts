@@ -165,3 +165,12 @@ export function createRecord(kind: RecordKind, id: number, fields: Omit<CatalogR
   const source = { kind, id: String(id) };
   return { ...fields, source: { ...source, fingerprint: recordFingerprint(source, fields) } };
 }
+
+export function snapshotRecord(records: CatalogRecord[], kind: RecordKind, recordId: string) {
+  const matches = records.filter(({ source }) => source.kind === kind && source.id === recordId);
+  const [record] = matches;
+  if (!record || matches.length !== 1) throw new Error(`The snapshot must contain exactly one ${kind} record #${recordId}`);
+  const { source, ...fields } = record;
+  if (recordFingerprint({ kind, id: recordId }, fields) !== source.fingerprint) throw new Error('The saved snapshot record changed');
+  return record;
+}

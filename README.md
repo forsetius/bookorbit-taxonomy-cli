@@ -115,6 +115,15 @@ node dist/cli.js attach --snapshot runs/001/inventory.json --dock 50 --book 100 
 
 Wykonanie korzysta z funkcji BookOrbit do dodania formatu do wskazanego rekordu. Przy `--execute --resume` CLI odczytuje Dock i docelową książkę, porównuje istniejące oraz nowe pliki i metadane. Dziennik wskazuje, czy finalizacja została wysłana. Po wysłaniu wznowienie nie wysyła jej ponownie.
 
+## Podgląd przeniesienia książki
+
+`move-preview` porównuje książkę ze snapshotem i prosi BookOrbit o podgląd przeniesienia do wskazanej biblioteki. Raport obejmuje docelową ścieżkę, konflikty, zmianę układu plików i ewentualne skutki dla dostępu. Zmiany wymagające przeglądu można rozstrzygnąć w interfejsie BookOrbit, który obsługuje również podgląd kolejki przenoszenia.
+
+```bash
+node dist/cli.js move-preview --snapshot runs/001/books.json --book 100 --to studies \
+  --output runs/001/move-preview.json
+```
+
 ## Format planu
 
 Skopiuj `snapshotId` i cały obiekt `source` z eksportu. Każde źródło może wystąpić w planie raz. Fingerprint to SHA-256 z metadanych i listy plików raportowanych przez API.
